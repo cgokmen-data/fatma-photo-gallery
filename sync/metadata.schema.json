@@ -1,0 +1,83 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://fatma-photo-gallery.example/schemas/metadata.schema.json",
+  "title": "Photo metadata",
+  "description": "Metadata for a photo displayed in the gallery.",
+  "type": "object",
+  "properties": {
+    "id": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Stable unique identifier for the photo."
+    },
+    "filename": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Original source filename, including its extension."
+    },
+    "title": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Human-readable title shown in the gallery."
+    },
+    "dateTaken": {
+      "type": "string",
+      "format": "date-time",
+      "description": "Capture date and time in ISO 8601 format."
+    },
+    "width": {
+      "type": "integer",
+      "minimum": 1,
+      "description": "Width of the original photo in pixels."
+    },
+    "height": {
+      "type": "integer",
+      "minimum": 1,
+      "description": "Height of the original photo in pixels."
+    },
+    "camera": {
+      "type": ["string", "null"],
+      "description": "Camera make and model, when available."
+    },
+    "lens": {
+      "type": ["string", "null"],
+      "description": "Lens make and model, when available."
+    },
+    "iso": {
+      "type": ["integer", "null"],
+      "minimum": 1,
+      "description": "ISO sensitivity, when available."
+    },
+    "aperture": {
+      "type": ["number", "null"],
+      "exclusiveMinimum": 0,
+      "description": "Aperture f-number, when available."
+    },
+    "shutterSpeed": {
+      "type": ["string", "null"],
+      "minLength": 1,
+      "description": "Shutter speed as recorded or formatted for display, when available."
+    },
+    "imagePath": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Gallery-relative path to the display image."
+    },
+    "thumbnailPath": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Gallery-relative path to the thumbnail image."
+    }
+  },
+  "required": [
+    "id",
+    "filename",
+    "title",
+    "dateTaken",
+    "width",
+    "height",
+    "imagePath",
+    "thumbnailPath"
+  ],
+  "additionalProperties": false
+}

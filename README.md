@@ -20,6 +20,24 @@ You can start editing the page by modifying `app/page.tsx`. The page auto-update
 
 This project uses [`next/font`](https://nextjs.org/docs/app/building-your-application/optimizing/fonts) to automatically optimize and load [Geist](https://vercel.com/font), a new font family for Vercel.
 
+## Photo processing
+
+On Windows, create and activate a virtual environment, then install the Python dependencies:
+
+```powershell
+py -m venv .venv
+.\.venv\Scripts\Activate.ps1
+python -m pip install -r requirements.txt
+```
+
+Copy `sync/config.local.example.json` to `sync/config.local.json` and set `source_folder` to the local OneDrive-synced photo folder. Then run the processor from the project root:
+
+```powershell
+python -m sync.sync
+```
+
+The processor writes WebP images, thumbnails, and `public/gallery/metadata.json`. If a photo has no usable EXIF capture date, its file modification time is recorded in UTC. Failed images are logged and excluded while metadata is still written for successful images; the final summary lists the success count, error count, and failed paths.
+
 ## Learn More
 
 To learn more about Next.js, take a look at the following resources:

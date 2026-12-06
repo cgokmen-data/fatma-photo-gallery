@@ -1,0 +1,8 @@
+{
+  "source_folder": "C:\\Users\\YOUR_USERNAME\\OneDrive\\PhotoPortfolio\\source",
+  "gallery_images_folder": "public\\gallery\\images",
+  "gallery_thumbnails_folder": "public\\gallery\\thumbnails",
+  "webp_quality": 82,
+  "max_image_width": 2560,
+  "thumbnail_width": 400
+}

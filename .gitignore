@@ -12,6 +12,9 @@
 
 # testing
 /coverage
+__pycache__/
+*.py[cod]
+/sync/config.local.json
 
 # next.js
 /.next/

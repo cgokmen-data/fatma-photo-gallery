@@ -1,0 +1,166 @@
+import json
+import os
+import tempfile
+import unittest
+from pathlib import Path
+
+from PIL import ExifTags, Image
+from PIL.TiffImagePlugin import IFDRational
+from jsonschema import Draft202012Validator
+
+from sync.image_processor import ProcessorConfig, process_gallery
+
+
+class ImageProcessorTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.temporary_directory = tempfile.TemporaryDirectory()
+        self.root = Path(self.temporary_directory.name)
+        self.source_folder = self.root / "source"
+        self.public_folder = self.root / "public"
+        self.gallery_folder = self.public_folder / "gallery"
+        self.images_folder = self.gallery_folder / "images"
+        self.thumbnails_folder = self.gallery_folder / "thumbnails"
+        self.metadata_path = self.gallery_folder / "metadata.json"
+        self.source_folder.mkdir()
+        self.config = ProcessorConfig(
+            source_folder=self.source_folder,
+            gallery_images_folder=self.images_folder,
+            gallery_thumbnails_folder=self.thumbnails_folder,
+            metadata_path=self.metadata_path,
+        )
+
+    def tearDown(self) -> None:
+        self.temporary_directory.cleanup()
+
+    def _save_image(
+        self,
+        relative_path: str,
+        image_format: str,
+        size: tuple[int, int],
+        *,
+        exif: Image.Exif | None = None,
+        mode: str = "RGB",
+    ) -> Path:
+        path = self.source_folder / relative_path
+        path.parent.mkdir(parents=True, exist_ok=True)
+        image = Image.new(mode, size, "navy")
+        try:
+            if mode == "RGBA":
+                image.putpixel((0, 0), (0, 0, 0, 0))
+            image.save(
+                path,
+                format=image_format,
+                exif=exif.tobytes() if exif else b"",
+            )
+        finally:
+            image.close()
+        return path
+
+    def test_processes_supported_formats_and_writes_valid_manifest(self) -> None:
+        source_paths = [
+            self._save_image("landscape.jpg", "JPEG", (3000, 1500)),
+            self._save_image("portrait.JPEG", "JPEG", (200, 400)),
+            self._save_image(
+                "nested/transparent.png",
+                "PNG",
+                (800, 400),
+                mode="RGBA",
+            ),
+            self._save_image("web-photo.webp", "WEBP", (600, 300)),
+        ]
+        fixed_timestamp = 1_704_067_200
+        for path in source_paths:
+            os.utime(path, (fixed_timestamp, fixed_timestamp))
+        self._save_image("ignored.gif", "GIF", (20, 20))
+
+        result = process_gallery(self.config)
+
+        self.assertEqual(result.success_count, 4)
+        self.assertEqual(result.error_count, 0)
+        manifest = json.loads(self.metadata_path.read_text(encoding="utf-8"))
+        self.assertEqual(len(manifest), result.success_count)
+        self.assertEqual(manifest[0]["dateTaken"], "2024-01-01T00:00:00Z")
+        schema = json.loads(
+            (Path(__file__).parents[1] / "metadata.schema.json").read_text(
+                encoding="utf-8"
+            )
+        )
+        validator = Draft202012Validator(schema)
+        for photo in manifest:
+            validator.validate(photo)
+            self.assertTrue(
+                (self.public_folder / photo["imagePath"].lstrip("/")).is_file()
+            )
+            self.assertTrue(
+                (self.public_folder / photo["thumbnailPath"].lstrip("/")).is_file()
+            )
+
+        landscape = next(photo for photo in manifest if photo["filename"] == "landscape.jpg")
+        with Image.open(
+            self.public_folder / landscape["imagePath"].lstrip("/")
+        ) as image:
+            self.assertEqual(image.format, "WEBP")
+            self.assertEqual(image.size, (2560, 1280))
+        with Image.open(
+            self.public_folder / landscape["thumbnailPath"].lstrip("/")
+        ) as image:
+            self.assertEqual(image.size, (400, 200))
+
+        transparent_photo = next(
+            photo for photo in manifest if photo["filename"] == "transparent.png"
+        )
+        with Image.open(
+            self.public_folder / transparent_photo["imagePath"].lstrip("/")
+        ) as image:
+            self.assertEqual(image.mode, "RGBA")
+
+    def test_extracts_exif_fields_and_normalizes_naive_date_to_utc(self) -> None:
+        exif = Image.Exif()
+        exif[ExifTags.Base.Make] = "Example"
+        exif[ExifTags.Base.Model] = "Camera"
+        exif_ifd = exif.get_ifd(ExifTags.IFD.Exif)
+        exif_ifd.update(
+            {
+                ExifTags.Base.LensModel: "Prime 50mm",
+                ExifTags.Base.ISOSpeedRatings: 100,
+                ExifTags.Base.FNumber: IFDRational(28, 10),
+                ExifTags.Base.ExposureTime: IFDRational(1, 125),
+                ExifTags.Base.DateTimeOriginal: "2023:05:06 07:08:09",
+            }
+        )
+        self._save_image("with-exif.jpg", "JPEG", (64, 32), exif=exif)
+
+        result = process_gallery(self.config)
+
+        self.assertEqual(result.success_count, 1)
+        photo = json.loads(self.metadata_path.read_text(encoding="utf-8"))[0]
+        self.assertEqual(photo["camera"], "Example Camera")
+        self.assertEqual(photo["lens"], "Prime 50mm")
+        self.assertEqual(photo["iso"], 100)
+        self.assertEqual(photo["aperture"], 2.8)
+        self.assertEqual(photo["shutterSpeed"], "1/125 s")
+        self.assertEqual(photo["dateTaken"], "2023-05-06T07:08:09Z")
+
+    def test_failed_image_is_logged_and_excluded_from_metadata(self) -> None:
+        self._save_image("good.jpg", "JPEG", (64, 32))
+        invalid_path = self.source_folder / "broken.jpg"
+        invalid_path.write_bytes(b"not an image")
+
+        with self.assertLogs("gallery.image_processor", level="ERROR") as logs:
+            result = process_gallery(self.config)
+
+        self.assertEqual(result.success_count, 1)
+        self.assertEqual(result.error_count, 1)
+        self.assertEqual(result.failed_files, ("broken.jpg",))
+        manifest = json.loads(self.metadata_path.read_text(encoding="utf-8"))
+        self.assertEqual([photo["filename"] for photo in manifest], ["good.jpg"])
+        self.assertIn("Could not process image broken.jpg", logs.output[0])
+
+    def test_empty_source_does_not_publish_an_empty_manifest(self) -> None:
+        with self.assertRaises(FileNotFoundError):
+            process_gallery(self.config)
+        self.assertFalse(self.metadata_path.exists())
+
+
+if __name__ == "__main__":
+    unittest.main()
