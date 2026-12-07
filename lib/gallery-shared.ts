@@ -1,0 +1,29 @@
+export type PhotoMetadata = {
+  id: string;
+  filename: string;
+  title: string;
+  dateTaken: string;
+  width: number;
+  height: number;
+  camera?: string | null;
+  lens?: string | null;
+  iso?: number | null;
+  aperture?: number | null;
+  shutterSpeed?: string | null;
+  imagePath: string;
+  thumbnailPath: string;
+};
+
+export function formatPhotoDate(dateTaken: string): string {
+  const date = new Date(dateTaken);
+  if (Number.isNaN(date.getTime())) {
+    return "Tarih bilinmiyor";
+  }
+
+  return new Intl.DateTimeFormat("tr-TR", {
+    day: "numeric",
+    month: "long",
+    timeZone: "UTC",
+    year: "numeric",
+  }).format(date);
+}

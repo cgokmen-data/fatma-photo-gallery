@@ -1,21 +1,8 @@
 import { readFile } from "node:fs/promises";
 import path from "node:path";
+import type { PhotoMetadata } from "./gallery-shared";
 
-export type PhotoMetadata = {
-  id: string;
-  filename: string;
-  title: string;
-  dateTaken: string;
-  width: number;
-  height: number;
-  camera?: string | null;
-  lens?: string | null;
-  iso?: number | null;
-  aperture?: number | null;
-  shutterSpeed?: string | null;
-  imagePath: string;
-  thumbnailPath: string;
-};
+export type { PhotoMetadata } from "./gallery-shared";
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
