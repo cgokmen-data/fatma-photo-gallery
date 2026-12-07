@@ -15,6 +15,15 @@
       "minLength": 1,
       "description": "Original source filename, including its extension."
     },
+    "album": {
+      "type": "string",
+      "description": "Name of the source file's parent folder; empty for files at the source root."
+    },
+    "relativePath": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Source path relative to the configured source folder, using forward slashes."
+    },
     "title": {
       "type": "string",
       "minLength": 1,

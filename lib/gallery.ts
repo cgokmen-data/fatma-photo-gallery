@@ -17,6 +17,18 @@ function isGalleryPath(value: unknown, folder: string): value is string {
   );
 }
 
+function isSourceRelativePath(value: unknown): value is string {
+  return (
+    typeof value === "string" &&
+    value.length > 0 &&
+    !value.startsWith("/") &&
+    !value.includes("\\") &&
+    value
+      .split("/")
+      .every((segment) => segment.length > 0 && segment !== "." && segment !== "..")
+  );
+}
+
 function isPhotoMetadata(value: unknown): value is PhotoMetadata {
   if (!isRecord(value)) {
     return false;
@@ -42,6 +54,8 @@ function isPhotoMetadata(value: unknown): value is PhotoMetadata {
     value.id.length > 0 &&
     typeof value.filename === "string" &&
     value.filename.length > 0 &&
+    (!("album" in value) || typeof value.album === "string") &&
+    (!("relativePath" in value) || isSourceRelativePath(value.relativePath)) &&
     typeof value.title === "string" &&
     value.title.length > 0 &&
     typeof value.dateTaken === "string" &&

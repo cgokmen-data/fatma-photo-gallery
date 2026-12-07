@@ -9,8 +9,28 @@ type GalleryClientProps = {
   photos: PhotoMetadata[];
 };
 
+const filterButtonBaseClasses =
+  "rounded-full border px-4 py-2 text-sm font-medium transition focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-amber-200";
+const activeFilterClasses = "border-amber-200 bg-amber-100 text-stone-950";
+const inactiveFilterClasses =
+  "border-white/10 bg-white/[0.03] text-stone-300 hover:border-amber-100/40 hover:text-amber-100";
+
 export default function GalleryClient({ photos }: GalleryClientProps) {
+  const [selectedAlbum, setSelectedAlbum] = useState<string | null>(null);
   const [selectedIndex, setSelectedIndex] = useState<number | null>(null);
+  const albums = Array.from(
+    new Set(
+      photos.flatMap((photo) => (photo.album ? [photo.album] : [])),
+    ),
+  ).sort((left, right) => left.localeCompare(right, "tr"));
+  const filterOptions: { label: string; album: string | null }[] = [
+    { label: "Tümü", album: null },
+    ...albums.map((album) => ({ label: album, album })),
+  ];
+  const filteredPhotos =
+    selectedAlbum === null
+      ? photos
+      : photos.filter((photo) => photo.album === selectedAlbum);
 
   const closeLightbox = useCallback(() => {
     setSelectedIndex(null);
@@ -18,18 +38,20 @@ export default function GalleryClient({ photos }: GalleryClientProps) {
 
   const showPrevious = useCallback(() => {
     setSelectedIndex((current) =>
-      current === null ? null : (current - 1 + photos.length) % photos.length,
+      current === null
+        ? null
+        : (current - 1 + filteredPhotos.length) % filteredPhotos.length,
     );
-  }, [photos.length]);
+  }, [filteredPhotos.length]);
 
   const showNext = useCallback(() => {
     setSelectedIndex((current) =>
-      current === null ? null : (current + 1) % photos.length,
+      current === null ? null : (current + 1) % filteredPhotos.length,
     );
-  }, [photos.length]);
+  }, [filteredPhotos.length]);
 
   const selectedPhoto =
-    selectedIndex === null ? null : photos[selectedIndex] ?? null;
+    selectedIndex === null ? null : filteredPhotos[selectedIndex] ?? null;
 
   if (photos.length === 0) {
     return (
@@ -59,10 +81,36 @@ export default function GalleryClient({ photos }: GalleryClientProps) {
         >
           Galeri
         </h2>
-        <p className="text-sm text-stone-500">{photos.length} fotoğraf</p>
+        <p className="text-sm text-stone-500">
+          {filteredPhotos.length} fotoğraf
+        </p>
       </div>
+      <nav
+        aria-label="Albüm filtresi"
+        className="mb-6 flex flex-wrap gap-2"
+      >
+        {filterOptions.map(({ label, album }) => {
+          const isActive = selectedAlbum === album;
+          return (
+            <button
+              key={album ?? "all"}
+              type="button"
+              aria-pressed={isActive}
+              onClick={() => {
+                setSelectedAlbum(album);
+                setSelectedIndex(null);
+              }}
+              className={`${filterButtonBaseClasses} ${
+                isActive ? activeFilterClasses : inactiveFilterClasses
+              }`}
+            >
+              {label}
+            </button>
+          );
+        })}
+      </nav>
       <div className="columns-1 gap-5 sm:columns-2 lg:columns-3 xl:columns-4">
-        {photos.map((photo, index) => (
+        {filteredPhotos.map((photo, index) => (
           <PhotoCard
             key={photo.id}
             photo={photo}
@@ -74,7 +122,7 @@ export default function GalleryClient({ photos }: GalleryClientProps) {
         <PhotoLightbox
           photo={selectedPhoto}
           currentIndex={selectedIndex}
-          totalPhotos={photos.length}
+          totalPhotos={filteredPhotos.length}
           onClose={closeLightbox}
           onPrevious={showPrevious}
           onNext={showNext}

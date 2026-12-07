@@ -95,6 +95,18 @@ class ImageProcessorTests(unittest.TestCase):
                 (self.public_folder / photo["thumbnailPath"].lstrip("/")).is_file()
             )
 
+        transparent_photo = next(
+            photo for photo in manifest if photo["filename"] == "transparent.png"
+        )
+        self.assertEqual(transparent_photo["album"], "nested")
+        self.assertEqual(transparent_photo["relativePath"], "nested/transparent.png")
+        legacy_photo = {
+            key: value
+            for key, value in transparent_photo.items()
+            if key not in {"album", "relativePath"}
+        }
+        validator.validate(legacy_photo)
+
         landscape = next(photo for photo in manifest if photo["filename"] == "landscape.jpg")
         with Image.open(
             self.public_folder / landscape["imagePath"].lstrip("/")
@@ -106,9 +118,6 @@ class ImageProcessorTests(unittest.TestCase):
         ) as image:
             self.assertEqual(image.size, (400, 200))
 
-        transparent_photo = next(
-            photo for photo in manifest if photo["filename"] == "transparent.png"
-        )
         with Image.open(
             self.public_folder / transparent_photo["imagePath"].lstrip("/")
         ) as image:
@@ -140,6 +149,32 @@ class ImageProcessorTests(unittest.TestCase):
         self.assertEqual(photo["aperture"], 2.8)
         self.assertEqual(photo["shutterSpeed"], "1/125 s")
         self.assertEqual(photo["dateTaken"], "2023-05-06T07:08:09Z")
+
+    def test_processes_mpo_image_with_jpeg_extension(self) -> None:
+        source_path = self.source_folder / "Bangladeş" / "stereo.jpg"
+        source_path.parent.mkdir(parents=True)
+        with (
+            Image.new("RGB", (32, 24), "navy") as first_image,
+            Image.new("RGB", (16, 12), "gold") as second_image,
+        ):
+            first_image.save(
+                source_path,
+                format="MPO",
+                save_all=True,
+                append_images=[second_image],
+            )
+
+        result = process_gallery(self.config)
+
+        self.assertEqual(result.success_count, 1)
+        self.assertEqual(result.error_count, 0)
+        manifest = json.loads(self.metadata_path.read_text(encoding="utf-8"))
+        self.assertEqual([photo["filename"] for photo in manifest], ["stereo.jpg"])
+        self.assertEqual(manifest[0]["album"], "Bangladeş")
+        self.assertEqual(manifest[0]["relativePath"], "Bangladeş/stereo.jpg")
+        image_path = self.public_folder / manifest[0]["imagePath"].lstrip("/")
+        with Image.open(image_path) as image:
+            self.assertEqual(image.format, "WEBP")
 
     def test_failed_image_is_logged_and_excluded_from_metadata(self) -> None:
         self._save_image("good.jpg", "JPEG", (64, 32))

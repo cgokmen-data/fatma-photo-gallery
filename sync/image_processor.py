@@ -48,6 +48,8 @@ class ProcessorConfig:
 class PhotoMetadata(TypedDict):
     id: str
     filename: str
+    album: str
+    relativePath: str
     title: str
     dateTaken: str
     width: int
@@ -287,6 +289,8 @@ def _process_image(
     return {
         "id": photo_id,
         "filename": source_path.name,
+        "album": relative_path.parent.name,
+        "relativePath": relative_path.as_posix(),
         "title": _make_title(source_path.name),
         "dateTaken": _normalize_date_taken(exif["dateTaken"], source_path),
         "width": width,

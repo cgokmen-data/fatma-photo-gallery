@@ -176,6 +176,7 @@ def read_exif(image_path: str | Path) -> ExifMetadata:
     """Return normalized EXIF fields from a JPG, JPEG, PNG, or WEBP image.
 
     Missing or malformed optional EXIF values are returned as ``None``.
+    MPO images using a JPG or JPEG extension are treated as JPEG images.
     File access errors, unreadable images, and extension/format mismatches
     are raised to the caller.
     """
@@ -185,7 +186,8 @@ def read_exif(image_path: str | Path) -> ExifMetadata:
         raise ValueError(f"Unsupported image extension: {path.suffix or '(none)'}")
 
     with Image.open(path) as image:
-        if image.format != expected_format:
+        is_mpo_jpeg = expected_format == "JPEG" and image.format == "MPO"
+        if image.format != expected_format and not is_mpo_jpeg:
             raise ValueError(
                 f"Image format {image.format or '(unknown)'} does not match "
                 f"the {path.suffix} extension."

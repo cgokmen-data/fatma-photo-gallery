@@ -36,7 +36,7 @@ Copy `sync/config.local.example.json` to `sync/config.local.json` and set `sourc
 python -m sync.sync
 ```
 
-The processor writes WebP images, thumbnails, and `public/gallery/metadata.json`. If a photo has no usable EXIF capture date, its file modification time is recorded in UTC. Failed images are logged and excluded while metadata is still written for successful images; the final summary lists the success count, error count, and failed paths.
+The processor writes WebP images, thumbnails, and `public/gallery/metadata.json`. Each new metadata entry includes `album` (the source file's parent folder) and `relativePath` (the path relative to the configured source folder, using forward slashes). Both fields are optional when reading older metadata. If a photo has no usable EXIF capture date, its file modification time is recorded in UTC. Failed images are logged and excluded while metadata is still written for successful images; the final summary lists the success count, error count, and failed paths.
 
 ## Learn More
 

@@ -1,6 +1,8 @@
 export type PhotoMetadata = {
   id: string;
   filename: string;
+  album?: string;
+  relativePath?: string;
   title: string;
   dateTaken: string;
   width: number;
