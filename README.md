@@ -38,29 +38,6 @@ python -m sync.sync
 
 The processor writes WebP images, thumbnails, and `public/gallery/metadata.json`. Each new metadata entry includes `album` (the source file's parent folder) and `relativePath` (the path relative to the configured source folder, using forward slashes). Both fields are optional when reading older metadata. If a photo has no usable EXIF capture date, its file modification time is recorded in UTC. Failed images are logged and excluded while metadata is still written for successful images; the final summary lists the success count, error count, and failed paths.
 
-## Photo view counts
-
-View counts are stored in Supabase and increment when a photo is opened in the
-lightbox or shown in the slideshow. The count shown under each gallery photo is
-the total number of recorded displays.
-
-1. In the Supabase SQL Editor, run [`supabase/photo_views.sql`](./supabase/photo_views.sql).
-2. Set `SUPABASE_URL` and `SUPABASE_SECRET_KEY` in `.env.local` for local
-   development. Keep the secret key private; do not add a `NEXT_PUBLIC_` prefix
-   or commit it. The URL and secret key are available in the Supabase project's
-   API settings:
-
-   ```env
-   SUPABASE_URL=https://<project-ref>.supabase.co
-   SUPABASE_SECRET_KEY=<secret-key>
-   ```
-
-   Existing projects may use `SUPABASE_SERVICE_ROLE_KEY` with the legacy
-   `service_role` JWT key instead.
-
-3. Add both variables to the Vercel project's Environment Variables for the
-   environments where the gallery is deployed, then redeploy.
-
 ## Learn More
 
 To learn more about Next.js, take a look at the following resources:

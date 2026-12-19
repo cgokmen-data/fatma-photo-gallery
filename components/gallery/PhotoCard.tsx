@@ -3,17 +3,10 @@ import { formatPhotoDate, type PhotoMetadata } from "@/lib/gallery-shared";
 
 type PhotoCardProps = {
   photo: PhotoMetadata;
-  viewCount: number | null;
-  viewCountsUnavailable: boolean;
   onSelect: () => void;
 };
 
-export default function PhotoCard({
-  photo,
-  viewCount,
-  viewCountsUnavailable,
-  onSelect,
-}: PhotoCardProps) {
+export default function PhotoCard({ photo, onSelect }: PhotoCardProps) {
   return (
     <article className="mb-6 break-inside-avoid">
       <button
@@ -40,13 +33,6 @@ export default function PhotoCard({
           >
             {formatPhotoDate(photo.dateTaken)}
           </time>
-          <span className="mt-2 block text-xs text-stone-500">
-            {viewCount === null
-              ? viewCountsUnavailable
-                ? "Görüntülenme sayısı alınamadı"
-                : "Görüntülenme sayısı yükleniyor..."
-              : `${new Intl.NumberFormat("tr-TR").format(viewCount)} görüntülenme`}
-          </span>
         </span>
       </button>
     </article>
