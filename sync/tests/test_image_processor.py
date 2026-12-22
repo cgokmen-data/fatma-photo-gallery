@@ -15,6 +15,7 @@ from sync.image_processor import (
     ProcessorConfig,
     R2Settings,
     _create_r2_client,
+    _process_image,
     process_gallery,
 )
 
@@ -24,8 +25,11 @@ class FakeR2Client:
         self.objects: dict[str, bytes] = {}
         self.uploads: list[str] = []
         self.upload_options: list[dict[str, object]] = []
+        self.head_calls = 0
+        self.list_requests: list[str] = []
 
     def head_object(self, *, Bucket: str, Key: str) -> dict[str, object]:
+        self.head_calls += 1
         del Bucket
         if Key not in self.objects:
             raise ClientError(
@@ -44,14 +48,10 @@ class FakeR2Client:
         self.uploads.append(key)
         self.upload_options.append(request)
 
-    def list_objects_v2(self, *, Bucket: str, Prefix: str) -> dict[str, object]:
-        del Bucket
-        return {
-            "Contents": [
-                {"Key": key} for key in self.objects if key.startswith(Prefix)
-            ],
-            "IsTruncated": False,
-        }
+    def get_paginator(self, operation_name: str) -> "FakeR2Paginator":
+        if operation_name != "list_objects_v2":
+            raise AssertionError(f"Unexpected paginator: {operation_name}")
+        return FakeR2Paginator(self)
 
     def delete_objects(self, **request: object) -> dict[str, object]:
         del request["Bucket"]
@@ -59,6 +59,29 @@ class FakeR2Client:
         for item in delete["Objects"]:
             self.objects.pop(item["Key"], None)
         return {"Errors": []}
+
+
+class FakeR2Paginator:
+    def __init__(self, client: FakeR2Client) -> None:
+        self.client = client
+
+    def paginate(self, *, Bucket: str, Prefix: str):
+        del Bucket
+        self.client.list_requests.append(Prefix)
+        objects = [
+            {
+                "Key": key,
+                "Size": len(content),
+                "ETag": f'"{hashlib.md5(content).hexdigest()}"',
+            }
+            for key, content in sorted(self.client.objects.items())
+            if key.startswith(Prefix)
+        ]
+        if not objects:
+            yield {"Contents": []}
+            return
+        for start in range(len(objects)):
+            yield {"Contents": objects[start : start + 1]}
 
 
 class ImageProcessorTests(unittest.TestCase):
@@ -77,6 +100,7 @@ class ImageProcessorTests(unittest.TestCase):
             gallery_images_folder=self.images_folder,
             gallery_thumbnails_folder=self.thumbnails_folder,
             metadata_path=self.metadata_path,
+            cache_path=self.root / ".sync_cache.json",
         )
 
     def tearDown(self) -> None:
@@ -332,7 +356,7 @@ class ImageProcessorTests(unittest.TestCase):
             process_gallery(self.config)
         self.assertFalse(self.metadata_path.exists())
 
-    def test_r2_sync_skips_unchanged_images_and_removes_stale_keys(self) -> None:
+    def test_r2_sync_caches_unchanged_images_and_removes_stale_keys(self) -> None:
         first_source = self._save_image("album/first.jpg", "JPEG", (64, 32))
         second_source = self._save_image("album/second.jpg", "JPEG", (64, 32))
         r2_client = FakeR2Client()
@@ -365,17 +389,103 @@ class ImageProcessorTests(unittest.TestCase):
             )
             self.assertFalse(self.images_folder.exists())
             self.assertFalse(self.thumbnails_folder.exists())
+            cache = json.loads(r2_config.cache_path.read_text(encoding="utf-8"))
+            first_entry = cache["photos"]["album/first.jpg"]
+            self.assertEqual(first_entry["size"], first_source.stat().st_size)
+            self.assertEqual(
+                first_entry["mtime_ns"],
+                first_source.stat().st_mtime_ns,
+            )
+            self.assertEqual(
+                first_entry["image"]["key"],
+                f"images/{first_entry['photo']['id']}.webp",
+            )
 
-            second_result = process_gallery(r2_config)
+            with patch(
+                "sync.image_processor._process_image",
+                side_effect=AssertionError("cache hit should skip image processing"),
+            ) as process_image:
+                second_result = process_gallery(r2_config)
+            process_image.assert_not_called()
             self.assertEqual(second_result.success_count, 2)
             self.assertEqual(len(r2_client.uploads), 4)
 
+            previous_stat = first_source.stat()
+            with Image.new("RGB", (64, 32), "gold") as changed_image:
+                changed_image.save(first_source, format="JPEG")
+            os.utime(
+                first_source,
+                ns=(
+                    previous_stat.st_atime_ns,
+                    previous_stat.st_mtime_ns + 2_000_000_000,
+                ),
+            )
             second_source.unlink()
             third_result = process_gallery(r2_config)
 
         self.assertEqual(third_result.success_count, 1)
         self.assertEqual(len(r2_client.objects), 2)
-        self.assertTrue(all("first" not in key for key in r2_client.objects))
+        first_id = hashlib.sha256(b"album/first.jpg").hexdigest()
+        self.assertEqual(
+            set(r2_client.objects),
+            {f"images/{first_id}.webp", f"thumbnails/{first_id}.webp"},
+        )
+        self.assertEqual(len(r2_client.uploads), 6)
+        self.assertEqual(r2_client.head_calls, 0)
+        self.assertEqual(
+            r2_client.list_requests,
+            ["images/", "thumbnails/"] * 3,
+        )
+
+    def test_rebuild_cache_processes_unchanged_sources(self) -> None:
+        self._save_image("cached.jpg", "JPEG", (64, 32))
+        process_gallery(self.config)
+
+        with patch(
+            "sync.image_processor._process_image",
+            wraps=_process_image,
+        ) as process_image:
+            process_gallery(self.config, rebuild_cache=True)
+
+        process_image.assert_called_once()
+
+    def test_tag_rule_changes_invalidate_cached_metadata(self) -> None:
+        self._save_image("album/photo.jpg", "JPEG", (64, 32))
+        tags_path = self.root / "tags.json"
+        tags_path.write_text(
+            json.dumps({"by_file": {"album/photo.jpg": ["First"]}}),
+            encoding="utf-8",
+        )
+        with patch("sync.image_processor.TAGS_CONFIG", tags_path):
+            process_gallery(self.config)
+
+        tags_path.write_text(
+            json.dumps({"by_file": {"album/photo.jpg": ["Updated"]}}),
+            encoding="utf-8",
+        )
+        with (
+            patch("sync.image_processor.TAGS_CONFIG", tags_path),
+            patch(
+                "sync.image_processor._process_image",
+                wraps=_process_image,
+            ) as process_image,
+        ):
+            result = process_gallery(self.config)
+
+        self.assertEqual(result.success_count, 1)
+        process_image.assert_called_once()
+        manifest = json.loads(self.metadata_path.read_text(encoding="utf-8"))
+        self.assertEqual(manifest["photos"][0]["tags"], ["album", "Updated"])
+
+    def test_invalid_cache_requires_explicit_rebuild(self) -> None:
+        self._save_image("cached.jpg", "JPEG", (64, 32))
+        self.config.cache_path.write_text("{", encoding="utf-8")
+
+        with self.assertRaisesRegex(ValueError, "--rebuild-cache"):
+            process_gallery(self.config)
+
+        result = process_gallery(self.config, rebuild_cache=True)
+        self.assertEqual(result.success_count, 1)
 
     def test_r2_sync_clears_managed_objects_for_empty_source(self) -> None:
         r2_client = FakeR2Client()

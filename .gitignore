@@ -15,6 +15,7 @@
 __pycache__/
 *.py[cod]
 /sync/config.local.json
+/sync/.sync_cache.json
 /public/gallery/images/
 /public/gallery/thumbnails/
 

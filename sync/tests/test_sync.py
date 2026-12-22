@@ -24,7 +24,10 @@ class SyncCommandTests(unittest.TestCase):
 
         self.assertEqual(result, 0)
         load_config.assert_called_once_with(config_path)
-        process.assert_called_once_with(load_config.return_value)
+        process.assert_called_once_with(
+            load_config.return_value,
+            rebuild_cache=False,
+        )
         self.assertEqual(
             output.getvalue(),
             "Başarı sayısı: 3\nHata sayısı: 0\n",
@@ -53,6 +56,23 @@ class SyncCommandTests(unittest.TestCase):
             "Hata veren dosyalar:\n"
             "- broken.jpg\n"
             "- nested/unreadable.png\n",
+        )
+
+    def test_passes_rebuild_cache_flag_to_processor(self) -> None:
+        with (
+            patch("sync.sync.load_config") as load_config,
+            patch(
+                "sync.sync.process_gallery",
+                return_value=ProcessingResult(success_count=0, failed_files=()),
+            ) as process,
+            redirect_stdout(io.StringIO()),
+        ):
+            result = sync.main(["--rebuild-cache"])
+
+        self.assertEqual(result, 0)
+        process.assert_called_once_with(
+            load_config.return_value,
+            rebuild_cache=True,
         )
 
 

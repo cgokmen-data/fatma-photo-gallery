@@ -13,7 +13,7 @@ import warnings
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, TypedDict
+from typing import Any, TypedDict, TypeGuard
 from urllib.parse import quote, urlparse
 
 from jsonschema import Draft202012Validator
@@ -36,6 +36,8 @@ DEFAULT_CONFIG = SYNC_FOLDER / "config.local.json"
 EXAMPLE_CONFIG = SYNC_FOLDER / "config.local.example.json"
 METADATA_SCHEMA = SYNC_FOLDER / "metadata.schema.json"
 TAGS_CONFIG = SYNC_FOLDER / "tags.json"
+SYNC_CACHE_PATH = SYNC_FOLDER / ".sync_cache.json"
+CACHE_VERSION = 1
 
 
 @dataclass(frozen=True)
@@ -57,6 +59,7 @@ class ProcessorConfig:
     max_image_width: int = 2560
     thumbnail_width: int = 400
     r2: R2Settings | None = None
+    cache_path: Path | None = None
 
 
 class PhotoMetadata(TypedDict):
@@ -81,6 +84,32 @@ class PhotoMetadata(TypedDict):
 class GalleryManifest(TypedDict):
     photos: list[PhotoMetadata]
     tags: list[str]
+
+
+class CachedOutput(TypedDict):
+    key: str
+    size: int
+    etag: str
+
+
+class CacheEntry(TypedDict):
+    size: int
+    mtime_ns: int
+    photo: PhotoMetadata
+    image: CachedOutput
+    thumbnail: CachedOutput
+
+
+class R2Object(TypedDict):
+    Size: int
+    ETag: str
+
+
+@dataclass(frozen=True)
+class ProcessedPhoto:
+    photo: PhotoMetadata
+    image: CachedOutput
+    thumbnail: CachedOutput
 
 
 @dataclass(frozen=True)
@@ -233,9 +262,11 @@ def _save_webp_atomic(
     image: Image.Image,
     destination: Path,
     *,
+    object_key: str,
     quality: int,
     icc_profile: bytes | None,
-) -> None:
+) -> CachedOutput:
+    content = _encode_webp(image, quality=quality, icc_profile=icc_profile)
     destination.parent.mkdir(parents=True, exist_ok=True)
     temporary_path: Path | None = None
     try:
@@ -246,18 +277,39 @@ def _save_webp_atomic(
             delete=False,
         ) as temporary_file:
             temporary_path = Path(temporary_file.name)
-
-        image.save(
-            temporary_path,
-            format="WEBP",
-            quality=quality,
-            method=6,
-            icc_profile=icc_profile,
-        )
+            temporary_file.write(content)
+            temporary_file.flush()
+            os.fsync(temporary_file.fileno())
         os.replace(temporary_path, destination)
     finally:
         if temporary_path is not None and temporary_path.exists():
             temporary_path.unlink()
+    return _cached_output(object_key, content)
+
+
+def _encode_webp(
+    image: Image.Image,
+    *,
+    quality: int,
+    icc_profile: bytes | None,
+) -> bytes:
+    buffer = io.BytesIO()
+    image.save(
+        buffer,
+        format="WEBP",
+        quality=quality,
+        method=6,
+        icc_profile=icc_profile,
+    )
+    return buffer.getvalue()
+
+
+def _cached_output(object_key: str, content: bytes) -> CachedOutput:
+    return {
+        "key": object_key,
+        "size": len(content),
+        "etag": hashlib.md5(content).hexdigest(),
+    }
 
 
 def _create_r2_client(config: R2Settings) -> Any:
@@ -310,47 +362,21 @@ def _upload_webp_if_changed(
     object_key: str,
     config: ProcessorConfig,
     r2_client: Any,
+    existing_objects: dict[str, R2Object],
     icc_profile: bytes | None,
-) -> None:
-    buffer = io.BytesIO()
-    image.save(
-        buffer,
-        format="WEBP",
+) -> CachedOutput:
+    if config.r2 is None:
+        raise ValueError("Cloudflare R2 settings are required for an R2 upload.")
+    content = _encode_webp(
+        image,
         quality=config.webp_quality,
-        method=6,
         icc_profile=icc_profile,
     )
-    content = buffer.getvalue()
-    content_md5 = hashlib.md5(content).hexdigest()
+    output = _cached_output(object_key, content)
+    if _r2_object_matches(output, existing_objects.get(object_key)):
+        return output
 
-    from botocore.exceptions import BotoCoreError, ClientError
-
-    try:
-        existing = r2_client.head_object(
-            Bucket=config.r2.bucket_name,
-            Key=object_key,
-        )
-    except ClientError as error:
-        code = error.response.get("Error", {}).get("Code")
-        if code not in {"404", "NoSuchKey", "NotFound"}:
-            raise RuntimeError(
-                f"Could not check Cloudflare R2 object {object_key}: {error}"
-            ) from error
-        existing = None
-    except BotoCoreError as error:
-        raise RuntimeError(
-            f"Could not check Cloudflare R2 object {object_key}: {error}"
-        ) from error
-
-    existing_etag = (
-        str(existing.get("ETag", "")).strip('"') if existing is not None else ""
-    )
-    if (
-        existing is not None
-        and existing.get("ContentLength") == len(content)
-        and existing_etag == content_md5
-    ):
-        return
+    from botocore.exceptions import BotoCoreError
 
     try:
         r2_client.put_object(
@@ -364,12 +390,53 @@ def _upload_webp_if_changed(
         raise RuntimeError(
             f"Could not upload Cloudflare R2 object {object_key}: {error}"
         ) from error
+    existing_objects[object_key] = {
+        "Size": output["size"],
+        "ETag": f'"{output["etag"]}"',
+    }
+    return output
+
+
+def _r2_object_matches(
+    output: CachedOutput,
+    existing: R2Object | None,
+) -> bool:
+    return (
+        existing is not None
+        and existing["Size"] == output["size"]
+        and existing["ETag"].strip('"') == output["etag"]
+    )
+
+
+def _list_r2_objects(r2_client: Any, settings: R2Settings) -> dict[str, R2Object]:
+    from botocore.exceptions import BotoCoreError
+
+    existing_objects: dict[str, R2Object] = {}
+    try:
+        paginator = r2_client.get_paginator("list_objects_v2")
+        for prefix in ("images/", "thumbnails/"):
+            pages = paginator.paginate(Bucket=settings.bucket_name, Prefix=prefix)
+            for page in pages:
+                for item in page.get("Contents", []):
+                    key = item.get("Key")
+                    size = item.get("Size")
+                    etag = item.get("ETag")
+                    if (
+                        isinstance(key, str)
+                        and isinstance(size, int)
+                        and isinstance(etag, str)
+                    ):
+                        existing_objects[key] = {"Size": size, "ETag": etag}
+    except BotoCoreError as error:
+        raise RuntimeError(f"Could not list Cloudflare R2 objects: {error}") from error
+    return existing_objects
 
 
 def _remove_stale_r2_objects(
     r2_client: Any,
     *,
     settings: R2Settings,
+    existing_objects: dict[str, R2Object],
     photos: list[PhotoMetadata],
 ) -> None:
     from botocore.exceptions import BotoCoreError
@@ -379,32 +446,12 @@ def _remove_stale_r2_objects(
         for photo in photos
         for folder in ("images", "thumbnails")
     }
-    stale_keys: list[str] = []
+    stale_keys = [
+        key
+        for key in existing_objects
+        if key.startswith(("images/", "thumbnails/")) and key not in expected_keys
+    ]
     try:
-        for prefix in ("images/", "thumbnails/"):
-            continuation_token = None
-            while True:
-                request: dict[str, Any] = {
-                    "Bucket": settings.bucket_name,
-                    "Prefix": prefix,
-                }
-                if continuation_token:
-                    request["ContinuationToken"] = continuation_token
-                response = r2_client.list_objects_v2(**request)
-                stale_keys.extend(
-                    item["Key"]
-                    for item in response.get("Contents", [])
-                    if item["Key"] not in expected_keys
-                )
-                if not response.get("IsTruncated"):
-                    break
-                continuation_token = response.get("NextContinuationToken")
-                if not continuation_token:
-                    raise RuntimeError(
-                        f"Cloudflare R2 listing for {prefix} was truncated "
-                        "without a continuation token."
-                    )
-
         for start in range(0, len(stale_keys), 1000):
             batch = stale_keys[start : start + 1000]
             response = r2_client.delete_objects(
@@ -444,7 +491,8 @@ def _process_image(
     config: ProcessorConfig,
     tag_rules: TagRules,
     r2_client: Any | None = None,
-) -> PhotoMetadata:
+    existing_r2_objects: dict[str, R2Object],
+) -> ProcessedPhoto:
     relative_path = source_path.relative_to(source_folder)
     photo_id = hashlib.sha256(relative_path.as_posix().encode("utf-8")).hexdigest()
     image_destination = config.gallery_images_folder / f"{photo_id}.webp"
@@ -472,18 +520,20 @@ def _process_image(
                     )
                     try:
                         if r2_client is None:
-                            _save_webp_atomic(
+                            image_output = _save_webp_atomic(
                                 web_image,
                                 image_destination,
+                                object_key=f"images/{photo_id}.webp",
                                 quality=config.webp_quality,
                                 icc_profile=icc_profile,
                             )
                         else:
-                            _upload_webp_if_changed(
+                            image_output = _upload_webp_if_changed(
                                 web_image,
                                 object_key=f"images/{photo_id}.webp",
                                 config=config,
                                 r2_client=r2_client,
+                                existing_objects=existing_r2_objects,
                                 icc_profile=icc_profile,
                             )
                     finally:
@@ -495,18 +545,20 @@ def _process_image(
                     )
                     try:
                         if r2_client is None:
-                            _save_webp_atomic(
+                            thumbnail_output = _save_webp_atomic(
                                 thumbnail,
                                 thumbnail_destination,
+                                object_key=f"thumbnails/{photo_id}.webp",
                                 quality=config.webp_quality,
                                 icc_profile=icc_profile,
                             )
                         else:
-                            _upload_webp_if_changed(
+                            thumbnail_output = _upload_webp_if_changed(
                                 thumbnail,
                                 object_key=f"thumbnails/{photo_id}.webp",
                                 config=config,
                                 r2_client=r2_client,
+                                existing_objects=existing_r2_objects,
                                 icc_profile=icc_profile,
                             )
                     finally:
@@ -517,53 +569,224 @@ def _process_image(
                 oriented_image.close()
 
     public_folder = config.metadata_path.parent.parent
-    return {
-        "id": photo_id,
-        "filename": source_path.name,
-        "album": relative_path.parent.name,
-        "relativePath": relative_path.as_posix(),
-        "title": _make_title(source_path.name),
-        "dateTaken": _normalize_date_taken(exif["dateTaken"], source_path),
-        "width": width,
-        "height": height,
-        "camera": exif["camera"],
-        "lens": exif["lens"],
-        "iso": exif["iso"],
-        "aperture": exif["aperture"],
-        "shutterSpeed": exif["shutterSpeed"],
-        "tags": tags_for_photo(exif["keywords"], relative_path, tag_rules),
-        "imagePath": _public_path(image_destination, public_folder),
-        "thumbnailPath": _public_path(thumbnail_destination, public_folder),
+    return ProcessedPhoto(
+        photo={
+            "id": photo_id,
+            "filename": source_path.name,
+            "album": relative_path.parent.name,
+            "relativePath": relative_path.as_posix(),
+            "title": _make_title(source_path.name),
+            "dateTaken": _normalize_date_taken(exif["dateTaken"], source_path),
+            "width": width,
+            "height": height,
+            "camera": exif["camera"],
+            "lens": exif["lens"],
+            "iso": exif["iso"],
+            "aperture": exif["aperture"],
+            "shutterSpeed": exif["shutterSpeed"],
+            "tags": tags_for_photo(exif["keywords"], relative_path, tag_rules),
+            "imagePath": _public_path(image_destination, public_folder),
+            "thumbnailPath": _public_path(thumbnail_destination, public_folder),
+        },
+        image=image_output,
+        thumbnail=thumbnail_output,
+    )
+
+
+def _is_cached_output(value: object) -> TypeGuard[CachedOutput]:
+    return (
+        isinstance(value, dict)
+        and isinstance(value.get("key"), str)
+        and type(value.get("size")) is int
+        and value["size"] >= 0
+        and isinstance(value.get("etag"), str)
+    )
+
+
+def _is_photo_metadata(value: object) -> TypeGuard[PhotoMetadata]:
+    return (
+        isinstance(value, dict)
+        and isinstance(value.get("id"), str)
+        and isinstance(value.get("relativePath"), str)
+        and isinstance(value.get("imagePath"), str)
+        and isinstance(value.get("thumbnailPath"), str)
+        and isinstance(value.get("tags"), list)
+    )
+
+
+def _is_cache_entry(value: object) -> TypeGuard[CacheEntry]:
+    return (
+        isinstance(value, dict)
+        and type(value.get("size")) is int
+        and value["size"] >= 0
+        and type(value.get("mtime_ns")) is int
+        and value["mtime_ns"] >= 0
+        and _is_photo_metadata(value.get("photo"))
+        and _is_cached_output(value.get("image"))
+        and _is_cached_output(value.get("thumbnail"))
+    )
+
+
+def _cache_signature(
+    config: ProcessorConfig,
+    tag_rules: TagRules,
+) -> str:
+    signature_data = {
+        "version": CACHE_VERSION,
+        "source_folder": config.source_folder.resolve().as_posix(),
+        "webp_quality": config.webp_quality,
+        "max_image_width": config.max_image_width,
+        "thumbnail_width": config.thumbnail_width,
+        "tag_rules": tag_rules,
     }
+    encoded = json.dumps(
+        signature_data,
+        ensure_ascii=False,
+        sort_keys=True,
+        separators=(",", ":"),
+    ).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
+
+
+def _load_sync_cache(
+    cache_path: Path,
+    *,
+    signature: str,
+    rebuild_cache: bool,
+) -> dict[str, CacheEntry]:
+    if rebuild_cache or not cache_path.exists():
+        return {}
+    try:
+        cache = json.loads(cache_path.read_text(encoding="utf-8"))
+    except json.JSONDecodeError as error:
+        raise ValueError(
+            f"Sync cache is invalid at {cache_path}; rerun with --rebuild-cache."
+        ) from error
+
+    if (
+        not isinstance(cache, dict)
+        or cache.get("version") != CACHE_VERSION
+        or not isinstance(cache.get("signature"), str)
+        or not isinstance(cache.get("photos"), dict)
+    ):
+        raise ValueError(
+            f"Sync cache has an unsupported format at {cache_path}; "
+            "rerun with --rebuild-cache."
+        )
+    if cache["signature"] != signature:
+        LOGGER.info("Sync cache settings changed; rebuilding cached entries.")
+        return {}
+
+    entries: dict[str, CacheEntry] = {}
+    for relative_path, entry in cache["photos"].items():
+        if isinstance(relative_path, str) and _is_cache_entry(entry):
+            entries[relative_path] = entry
+        else:
+            LOGGER.warning("Ignoring invalid sync cache entry: %s", relative_path)
+    return entries
+
+
+def _cached_photo_is_usable(
+    relative_path: str,
+    entry: CacheEntry,
+    *,
+    size: int,
+    mtime_ns: int,
+    config: ProcessorConfig,
+    r2_client: Any | None,
+    existing_r2_objects: dict[str, R2Object],
+    photo_validator: Draft202012Validator,
+) -> bool:
+    if entry["size"] != size or entry["mtime_ns"] != mtime_ns:
+        return False
+    expected_id = hashlib.sha256(relative_path.encode("utf-8")).hexdigest()
+    photo = entry["photo"]
+    expected_image_key = f"images/{expected_id}.webp"
+    expected_thumbnail_key = f"thumbnails/{expected_id}.webp"
+    if (
+        photo["id"] != expected_id
+        or entry["image"]["key"] != expected_image_key
+        or entry["thumbnail"]["key"] != expected_thumbnail_key
+    ):
+        return False
+    try:
+        photo_validator.validate(photo)
+    except ValidationError:
+        return False
+
+    if r2_client is not None:
+        return (
+            _r2_object_matches(
+                entry["image"],
+                existing_r2_objects.get(expected_image_key),
+            )
+            and _r2_object_matches(
+                entry["thumbnail"],
+                existing_r2_objects.get(expected_thumbnail_key),
+            )
+        )
+
+    image_path = config.gallery_images_folder / f"{expected_id}.webp"
+    thumbnail_path = config.gallery_thumbnails_folder / f"{expected_id}.webp"
+    return (
+        image_path.is_file()
+        and thumbnail_path.is_file()
+        and image_path.stat().st_size == entry["image"]["size"]
+        and thumbnail_path.stat().st_size == entry["thumbnail"]["size"]
+    )
+
+
+def _write_json_atomic(destination: Path, value: object) -> None:
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    temporary_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=destination.parent,
+            prefix=f".{destination.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as temporary_file:
+            temporary_path = Path(temporary_file.name)
+            json.dump(value, temporary_file, ensure_ascii=False, indent=2)
+            temporary_file.write("\n")
+            temporary_file.flush()
+            os.fsync(temporary_file.fileno())
+        os.replace(temporary_path, destination)
+    finally:
+        if temporary_path is not None and temporary_path.exists():
+            temporary_path.unlink()
 
 
 def _write_metadata_atomic(
     metadata_path: Path,
     manifest: GalleryManifest,
 ) -> None:
-    metadata_path.parent.mkdir(parents=True, exist_ok=True)
-    temporary_path: Path | None = None
-    try:
-        with tempfile.NamedTemporaryFile(
-            mode="w",
-            encoding="utf-8",
-            dir=metadata_path.parent,
-            prefix=f".{metadata_path.name}.",
-            suffix=".tmp",
-            delete=False,
-        ) as temporary_file:
-            temporary_path = Path(temporary_file.name)
-            json.dump(manifest, temporary_file, ensure_ascii=False, indent=2)
-            temporary_file.write("\n")
-            temporary_file.flush()
-            os.fsync(temporary_file.fileno())
-        os.replace(temporary_path, metadata_path)
-    finally:
-        if temporary_path is not None and temporary_path.exists():
-            temporary_path.unlink()
+    _write_json_atomic(metadata_path, manifest)
 
 
-def process_gallery(config: ProcessorConfig) -> ProcessingResult:
+def _write_sync_cache_atomic(
+    cache_path: Path,
+    *,
+    signature: str,
+    photos: dict[str, CacheEntry],
+) -> None:
+    _write_json_atomic(
+        cache_path,
+        {
+            "version": CACHE_VERSION,
+            "signature": signature,
+            "photos": photos,
+        },
+    )
+
+
+def process_gallery(
+    config: ProcessorConfig,
+    *,
+    rebuild_cache: bool = False,
+) -> ProcessingResult:
     """Process every supported image and atomically publish the metadata list."""
     source_folder = config.source_folder.resolve()
     if not source_folder.is_dir():
@@ -603,6 +826,13 @@ def process_gallery(config: ProcessorConfig) -> ProcessingResult:
     photo_validator = Draft202012Validator(schema["$defs"]["photo"])
     manifest_validator = Draft202012Validator(schema)
     tag_rules = load_tag_rules(TAGS_CONFIG)
+    cache_signature = _cache_signature(config, tag_rules)
+    cache_path = config.cache_path or SYNC_CACHE_PATH
+    cached_entries = _load_sync_cache(
+        cache_path,
+        signature=cache_signature,
+        rebuild_cache=rebuild_cache,
+    )
 
     image_paths = _find_images(source_folder)
     if not image_paths and config.r2 is None:
@@ -611,22 +841,55 @@ def process_gallery(config: ProcessorConfig) -> ProcessingResult:
         )
 
     r2_client = _create_r2_client(config.r2) if config.r2 is not None else None
+    existing_r2_objects = (
+        _list_r2_objects(r2_client, config.r2)
+        if r2_client is not None and config.r2 is not None
+        else {}
+    )
     if r2_client is None:
         config.gallery_images_folder.mkdir(parents=True, exist_ok=True)
         config.gallery_thumbnails_folder.mkdir(parents=True, exist_ok=True)
 
     photos: list[PhotoMetadata] = []
     failed_files: list[str] = []
+    updated_cache: dict[str, CacheEntry] = {}
     for source_path in image_paths:
+        relative_path = source_path.relative_to(source_folder).as_posix()
         try:
-            photo = _process_image(
+            source_stat = source_path.stat()
+            cached_entry = cached_entries.get(relative_path)
+            if cached_entry is not None and _cached_photo_is_usable(
+                relative_path,
+                cached_entry,
+                size=source_stat.st_size,
+                mtime_ns=source_stat.st_mtime_ns,
+                config=config,
+                r2_client=r2_client,
+                existing_r2_objects=existing_r2_objects,
+                photo_validator=photo_validator,
+            ):
+                photos.append(cached_entry["photo"])
+                updated_cache[relative_path] = cached_entry
+                LOGGER.info("Using cached metadata for %s", source_path)
+                continue
+
+            processed = _process_image(
                 source_path,
                 source_folder=source_folder,
                 config=config,
                 tag_rules=tag_rules,
                 r2_client=r2_client,
+                existing_r2_objects=existing_r2_objects,
             )
-            photo_validator.validate(photo)
+            photo_validator.validate(processed.photo)
+            photos.append(processed.photo)
+            updated_cache[relative_path] = {
+                "size": source_stat.st_size,
+                "mtime_ns": source_stat.st_mtime_ns,
+                "photo": processed.photo,
+                "image": processed.image,
+                "thumbnail": processed.thumbnail,
+            }
         except (
             OSError,
             ValueError,
@@ -635,16 +898,19 @@ def process_gallery(config: ProcessorConfig) -> ProcessingResult:
             Image.DecompressionBombWarning,
             ValidationError,
         ) as error:
-            relative_path = source_path.relative_to(source_folder).as_posix()
             LOGGER.exception("Could not process image %s: %s", relative_path, error)
             failed_files.append(relative_path)
             continue
 
-        photos.append(photo)
         LOGGER.info("Processed %s", source_path)
 
-    if r2_client is not None and not failed_files:
-        _remove_stale_r2_objects(r2_client, settings=config.r2, photos=photos)
+    if r2_client is not None and config.r2 is not None and not failed_files:
+        _remove_stale_r2_objects(
+            r2_client,
+            settings=config.r2,
+            existing_objects=existing_r2_objects,
+            photos=photos,
+        )
     elif r2_client is not None:
         LOGGER.warning(
             "Skipping Cloudflare R2 cleanup because some source images failed."
@@ -658,6 +924,11 @@ def process_gallery(config: ProcessorConfig) -> ProcessingResult:
     }
     manifest_validator.validate(manifest)
     _write_metadata_atomic(config.metadata_path, manifest)
+    _write_sync_cache_atomic(
+        cache_path,
+        signature=cache_signature,
+        photos=updated_cache,
+    )
     LOGGER.info(
         "Published metadata for %s photo(s) to %s; %s image(s) failed.",
         len(manifest["photos"]),
@@ -689,6 +960,11 @@ def main(argv: list[str] | None = None) -> int:
         default=None,
         help="Path to a JSON config file (defaults to config.local.json or the example).",
     )
+    parser.add_argument(
+        "--rebuild-cache",
+        action="store_true",
+        help="Ignore the sync cache and regenerate it from all source images.",
+    )
     arguments = parser.parse_args(argv)
     logging.basicConfig(
         level=logging.INFO,
@@ -697,7 +973,7 @@ def main(argv: list[str] | None = None) -> int:
 
     try:
         config = load_config(arguments.config)
-        result = process_gallery(config)
+        result = process_gallery(config, rebuild_cache=arguments.rebuild_cache)
     except (OSError, RuntimeError, SchemaError, ValueError) as error:
         LOGGER.error("%s", error)
         return 1

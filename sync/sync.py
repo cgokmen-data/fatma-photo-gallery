@@ -27,6 +27,11 @@ def main(argv: list[str] | None = None) -> int:
         default=None,
         help="Path to a JSON config file (defaults to config.local.json or the example).",
     )
+    parser.add_argument(
+        "--rebuild-cache",
+        action="store_true",
+        help="Ignore the sync cache and regenerate it from all source images.",
+    )
     arguments = parser.parse_args(argv)
     logging.basicConfig(
         level=logging.WARNING,
@@ -35,7 +40,7 @@ def main(argv: list[str] | None = None) -> int:
 
     try:
         config = load_config(arguments.config)
-        result = process_gallery(config)
+        result = process_gallery(config, rebuild_cache=arguments.rebuild_cache)
     except (OSError, RuntimeError, SchemaError, ValueError) as error:
         LOGGER.error("%s", error)
         return 1
