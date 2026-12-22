@@ -30,13 +30,13 @@ py -m venv .venv
 python -m pip install -r requirements.txt
 ```
 
-Copy `sync/config.local.example.json` to `sync/config.local.json` and set `source_folder` to the local OneDrive-synced photo folder. Then run the processor from the project root:
+Copy `sync/config.local.example.json` to `sync/config.local.json` and set `source_folder` to the local OneDrive-synced photo folder. To publish images to Cloudflare R2, set `r2_account_id`, `r2_access_key_id`, and `r2_secret_access_key`; `r2_account_id` accepts either the account ID or the full `https://<account-id>.r2.cloudflarestorage.com` endpoint. The bucket defaults to `fatma-photo-gallery`. Set `r2_public_url` to the bucket's public development URL and copy the same URL into `.env.local` as `NEXT_PUBLIC_R2_PUBLIC_URL`. Keep credentials only in the ignored `sync/config.local.json`; `.env.example` is a safe template. With R2 credentials unset, the processor keeps writing images locally as before.
 
 ```powershell
 python -m sync.sync
 ```
 
-The processor writes WebP images, thumbnails, and `public/gallery/metadata.json`. Each new metadata entry includes `album` (the source file's parent folder) and `relativePath` (the path relative to the configured source folder, using forward slashes). Both fields are optional when reading older metadata. If a photo has no usable EXIF capture date, its file modification time is recorded in UTC. Failed images are logged and excluded while metadata is still written for successful images; the final summary lists the success count, error count, and failed paths.
+The processor writes WebP images and thumbnails to R2 when configured, otherwise to the local gallery; `public/gallery/metadata.json` remains local in both modes. R2 uploads use immutable cache headers, skip unchanged objects by size and ETag, and remove stale `images/` and `thumbnails/` keys only after a fully successful processing run. Cleanup is skipped when any source image fails. An existing but empty source folder in R2 mode is treated as an intentional removal of all photos and clears those two managed prefixes; a missing source folder always stops the sync. Each new metadata entry includes `album` (the source file's parent folder) and `relativePath` (the path relative to the configured source folder, using forward slashes). Both fields are optional when reading older metadata. If a photo has no usable EXIF capture date, its file modification time is recorded in UTC. Failed images are logged and excluded while metadata is still written for successful images; the final summary lists the success count, error count, and failed paths.
 
 ## Learn More
 

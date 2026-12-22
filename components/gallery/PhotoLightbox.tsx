@@ -3,7 +3,11 @@
 import Image from "next/image";
 import { useEffect, useRef } from "react";
 import type { TouchEvent } from "react";
-import { formatPhotoDate, type PhotoMetadata } from "@/lib/gallery-shared";
+import {
+  formatPhotoDate,
+  getGalleryAssetUrl,
+  type PhotoMetadata,
+} from "@/lib/gallery-shared";
 
 type PhotoLightboxProps = {
   photo: PhotoMetadata;
@@ -205,7 +209,7 @@ export default function PhotoLightbox({
             </button>
           )}
           <Image
-            src={photo.imagePath}
+            src={getGalleryAssetUrl(photo.imagePath)}
             alt={photo.title}
             width={photo.width}
             height={photo.height}

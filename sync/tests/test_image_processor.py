@@ -1,14 +1,64 @@
+import hashlib
 import json
 import os
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from PIL import ExifTags, Image
 from PIL.TiffImagePlugin import IFDRational
 from jsonschema import Draft202012Validator
+from botocore.exceptions import ClientError
 
-from sync.image_processor import ProcessorConfig, process_gallery
+from sync.image_processor import (
+    ProcessorConfig,
+    R2Settings,
+    _create_r2_client,
+    process_gallery,
+)
+
+
+class FakeR2Client:
+    def __init__(self) -> None:
+        self.objects: dict[str, bytes] = {}
+        self.uploads: list[str] = []
+        self.upload_options: list[dict[str, object]] = []
+
+    def head_object(self, *, Bucket: str, Key: str) -> dict[str, object]:
+        del Bucket
+        if Key not in self.objects:
+            raise ClientError(
+                {"Error": {"Code": "404", "Message": "Not found"}},
+                "HeadObject",
+            )
+        content = self.objects[Key]
+        return {
+            "ContentLength": len(content),
+            "ETag": f'"{hashlib.md5(content).hexdigest()}"',
+        }
+
+    def put_object(self, **request: object) -> None:
+        key = str(request["Key"])
+        self.objects[key] = bytes(request["Body"])
+        self.uploads.append(key)
+        self.upload_options.append(request)
+
+    def list_objects_v2(self, *, Bucket: str, Prefix: str) -> dict[str, object]:
+        del Bucket
+        return {
+            "Contents": [
+                {"Key": key} for key in self.objects if key.startswith(Prefix)
+            ],
+            "IsTruncated": False,
+        }
+
+    def delete_objects(self, **request: object) -> dict[str, object]:
+        del request["Bucket"]
+        delete = request["Delete"]
+        for item in delete["Objects"]:
+            self.objects.pop(item["Key"], None)
+        return {"Errors": []}
 
 
 class ImageProcessorTests(unittest.TestCase):
@@ -31,6 +81,24 @@ class ImageProcessorTests(unittest.TestCase):
 
     def tearDown(self) -> None:
         self.temporary_directory.cleanup()
+
+    def test_r2_client_accepts_endpoint_url_in_account_setting(self) -> None:
+        settings = R2Settings(
+            account_id="https://account.r2.cloudflarestorage.com",
+            access_key_id="key",
+            secret_access_key="secret",
+        )
+
+        with patch("boto3.client") as boto_client:
+            _create_r2_client(settings)
+
+        boto_client.assert_called_once_with(
+            "s3",
+            endpoint_url="https://account.r2.cloudflarestorage.com",
+            aws_access_key_id="key",
+            aws_secret_access_key="secret",
+            region_name="auto",
+        )
 
     def _save_image(
         self,
@@ -195,6 +263,83 @@ class ImageProcessorTests(unittest.TestCase):
         with self.assertRaises(FileNotFoundError):
             process_gallery(self.config)
         self.assertFalse(self.metadata_path.exists())
+
+    def test_r2_sync_skips_unchanged_images_and_removes_stale_keys(self) -> None:
+        first_source = self._save_image("album/first.jpg", "JPEG", (64, 32))
+        second_source = self._save_image("album/second.jpg", "JPEG", (64, 32))
+        r2_client = FakeR2Client()
+        r2_settings = R2Settings(
+            account_id="account",
+            access_key_id="key",
+            secret_access_key="secret",
+        )
+        r2_config = ProcessorConfig(
+            **{
+                **self.config.__dict__,
+                "r2": r2_settings,
+            }
+        )
+
+        with patch(
+            "sync.image_processor._create_r2_client",
+            return_value=r2_client,
+        ):
+            first_result = process_gallery(r2_config)
+            self.assertEqual(first_result.success_count, 2)
+            self.assertEqual(len(r2_client.uploads), 4)
+            self.assertTrue(
+                all(
+                    request["ContentType"] == "image/webp"
+                    and request["CacheControl"]
+                    == "public, max-age=31536000, immutable"
+                    for request in r2_client.upload_options
+                )
+            )
+            self.assertFalse(self.images_folder.exists())
+            self.assertFalse(self.thumbnails_folder.exists())
+
+            second_result = process_gallery(r2_config)
+            self.assertEqual(second_result.success_count, 2)
+            self.assertEqual(len(r2_client.uploads), 4)
+
+            second_source.unlink()
+            third_result = process_gallery(r2_config)
+
+        self.assertEqual(third_result.success_count, 1)
+        self.assertEqual(len(r2_client.objects), 2)
+        self.assertTrue(all("first" not in key for key in r2_client.objects))
+
+    def test_r2_sync_clears_managed_objects_for_empty_source(self) -> None:
+        r2_client = FakeR2Client()
+        r2_client.objects = {
+            "images/old-photo.webp": b"image",
+            "thumbnails/old-photo.webp": b"thumbnail",
+            "unmanaged/keep.txt": b"keep",
+        }
+        r2_settings = R2Settings(
+            account_id="account",
+            access_key_id="key",
+            secret_access_key="secret",
+        )
+        r2_config = ProcessorConfig(
+            **{
+                **self.config.__dict__,
+                "r2": r2_settings,
+            }
+        )
+
+        with patch(
+            "sync.image_processor._create_r2_client",
+            return_value=r2_client,
+        ):
+            result = process_gallery(r2_config)
+
+        self.assertEqual(result.success_count, 0)
+        self.assertEqual(
+            json.loads(self.metadata_path.read_text(encoding="utf-8")),
+            [],
+        )
+        self.assertEqual(r2_client.objects, {"unmanaged/keep.txt": b"keep"})
 
 
 if __name__ == "__main__":

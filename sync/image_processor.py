@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import io
 import json
 import logging
 import os
@@ -12,8 +13,8 @@ import warnings
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import TypedDict
-from urllib.parse import quote
+from typing import Any, TypedDict
+from urllib.parse import quote, urlparse
 
 from jsonschema import Draft202012Validator
 from jsonschema.exceptions import SchemaError, ValidationError
@@ -35,6 +36,15 @@ METADATA_SCHEMA = SYNC_FOLDER / "metadata.schema.json"
 
 
 @dataclass(frozen=True)
+class R2Settings:
+    account_id: str
+    access_key_id: str
+    secret_access_key: str
+    bucket_name: str = "fatma-photo-gallery"
+    public_url: str = ""
+
+
+@dataclass(frozen=True)
 class ProcessorConfig:
     source_folder: Path
     gallery_images_folder: Path
@@ -43,6 +53,7 @@ class ProcessorConfig:
     webp_quality: int = 82
     max_image_width: int = 2560
     thumbnail_width: int = 400
+    r2: R2Settings | None = None
 
 
 class PhotoMetadata(TypedDict):
@@ -121,6 +132,29 @@ def load_config(config_path: Path | None = None) -> ProcessorConfig:
         if numeric_settings[key] < 1:
             raise ValueError(f"Config setting {key!r} must be greater than zero.")
 
+    r2_keys = ("r2_account_id", "r2_access_key_id", "r2_secret_access_key")
+    r2_values: dict[str, str] = {}
+    for key in (*r2_keys, "r2_bucket_name", "r2_public_url"):
+        value = raw_config.get(key, "")
+        if not isinstance(value, str):
+            raise ValueError(f"Config setting {key!r} must be a string.")
+        r2_values[key] = value.strip()
+
+    configured_credentials = [bool(r2_values[key]) for key in r2_keys]
+    if any(configured_credentials) and not all(configured_credentials):
+        raise ValueError(
+            "R2 account ID, access key ID, and secret access key must all be set."
+        )
+    r2_settings = None
+    if all(configured_credentials):
+        r2_settings = R2Settings(
+            account_id=r2_values["r2_account_id"],
+            access_key_id=r2_values["r2_access_key_id"],
+            secret_access_key=r2_values["r2_secret_access_key"],
+            bucket_name=r2_values["r2_bucket_name"] or "fatma-photo-gallery",
+            public_url=r2_values["r2_public_url"].rstrip("/"),
+        )
+
     metadata_path = PROJECT_ROOT / "public" / "gallery" / "metadata.json"
     return ProcessorConfig(
         source_folder=_resolve_path(raw_config["source_folder"]),
@@ -129,6 +163,7 @@ def load_config(config_path: Path | None = None) -> ProcessorConfig:
             raw_config["gallery_thumbnails_folder"]
         ),
         metadata_path=metadata_path.resolve(),
+        r2=r2_settings,
         **numeric_settings,
     )
 
@@ -216,6 +251,173 @@ def _save_webp_atomic(
             temporary_path.unlink()
 
 
+def _create_r2_client(config: R2Settings) -> Any:
+    try:
+        import boto3
+        from botocore.exceptions import BotoCoreError
+    except ImportError as error:
+        raise RuntimeError(
+            "Cloudflare R2 sync requires boto3; install requirements.txt."
+        ) from error
+
+    if "://" in config.account_id:
+        parsed_endpoint = urlparse(config.account_id)
+        if (
+            parsed_endpoint.scheme != "https"
+            or not parsed_endpoint.hostname
+            or not parsed_endpoint.hostname.endswith(".r2.cloudflarestorage.com")
+            or parsed_endpoint.path not in {"", "/"}
+            or parsed_endpoint.query
+            or parsed_endpoint.fragment
+            or parsed_endpoint.username
+            or parsed_endpoint.password
+            or parsed_endpoint.port
+        ):
+            raise ValueError(
+                "r2_account_id must be an account ID or an HTTPS "
+                "Cloudflare R2 endpoint URL."
+            )
+        endpoint_url = f"https://{parsed_endpoint.hostname}"
+    else:
+        endpoint_url = (
+            f"https://{config.account_id}.r2.cloudflarestorage.com"
+        )
+
+    try:
+        return boto3.client(
+            "s3",
+            endpoint_url=endpoint_url,
+            aws_access_key_id=config.access_key_id,
+            aws_secret_access_key=config.secret_access_key,
+            region_name="auto",
+        )
+    except BotoCoreError as error:
+        raise RuntimeError(f"Could not configure Cloudflare R2: {error}") from error
+
+
+def _upload_webp_if_changed(
+    image: Image.Image,
+    *,
+    object_key: str,
+    config: ProcessorConfig,
+    r2_client: Any,
+    icc_profile: bytes | None,
+) -> None:
+    buffer = io.BytesIO()
+    image.save(
+        buffer,
+        format="WEBP",
+        quality=config.webp_quality,
+        method=6,
+        icc_profile=icc_profile,
+    )
+    content = buffer.getvalue()
+    content_md5 = hashlib.md5(content).hexdigest()
+
+    from botocore.exceptions import BotoCoreError, ClientError
+
+    try:
+        existing = r2_client.head_object(
+            Bucket=config.r2.bucket_name,
+            Key=object_key,
+        )
+    except ClientError as error:
+        code = error.response.get("Error", {}).get("Code")
+        if code not in {"404", "NoSuchKey", "NotFound"}:
+            raise RuntimeError(
+                f"Could not check Cloudflare R2 object {object_key}: {error}"
+            ) from error
+        existing = None
+    except BotoCoreError as error:
+        raise RuntimeError(
+            f"Could not check Cloudflare R2 object {object_key}: {error}"
+        ) from error
+
+    existing_etag = (
+        str(existing.get("ETag", "")).strip('"') if existing is not None else ""
+    )
+    if (
+        existing is not None
+        and existing.get("ContentLength") == len(content)
+        and existing_etag == content_md5
+    ):
+        return
+
+    try:
+        r2_client.put_object(
+            Bucket=config.r2.bucket_name,
+            Key=object_key,
+            Body=content,
+            ContentType="image/webp",
+            CacheControl="public, max-age=31536000, immutable",
+        )
+    except BotoCoreError as error:
+        raise RuntimeError(
+            f"Could not upload Cloudflare R2 object {object_key}: {error}"
+        ) from error
+
+
+def _remove_stale_r2_objects(
+    r2_client: Any,
+    *,
+    settings: R2Settings,
+    photos: list[PhotoMetadata],
+) -> None:
+    from botocore.exceptions import BotoCoreError
+
+    expected_keys = {
+        f"{folder}/{photo['id']}.webp"
+        for photo in photos
+        for folder in ("images", "thumbnails")
+    }
+    stale_keys: list[str] = []
+    try:
+        for prefix in ("images/", "thumbnails/"):
+            continuation_token = None
+            while True:
+                request: dict[str, Any] = {
+                    "Bucket": settings.bucket_name,
+                    "Prefix": prefix,
+                }
+                if continuation_token:
+                    request["ContinuationToken"] = continuation_token
+                response = r2_client.list_objects_v2(**request)
+                stale_keys.extend(
+                    item["Key"]
+                    for item in response.get("Contents", [])
+                    if item["Key"] not in expected_keys
+                )
+                if not response.get("IsTruncated"):
+                    break
+                continuation_token = response.get("NextContinuationToken")
+                if not continuation_token:
+                    raise RuntimeError(
+                        f"Cloudflare R2 listing for {prefix} was truncated "
+                        "without a continuation token."
+                    )
+
+        for start in range(0, len(stale_keys), 1000):
+            batch = stale_keys[start : start + 1000]
+            response = r2_client.delete_objects(
+                Bucket=settings.bucket_name,
+                Delete={
+                    "Objects": [{"Key": key} for key in batch],
+                    "Quiet": True,
+                },
+            )
+            errors = response.get("Errors", [])
+            if errors:
+                keys = ", ".join(item.get("Key", "<unknown>") for item in errors)
+                raise RuntimeError(
+                    f"Could not remove stale Cloudflare R2 objects: {keys}"
+                )
+    except BotoCoreError as error:
+        raise RuntimeError(f"Could not reconcile Cloudflare R2 objects: {error}") from error
+
+    if stale_keys:
+        LOGGER.info("Removed %s stale object(s) from Cloudflare R2.", len(stale_keys))
+
+
 def _public_path(path: Path, public_folder: Path) -> str:
     try:
         relative_path = path.resolve().relative_to(public_folder.resolve())
@@ -231,6 +433,7 @@ def _process_image(
     *,
     source_folder: Path,
     config: ProcessorConfig,
+    r2_client: Any | None = None,
 ) -> PhotoMetadata:
     relative_path = source_path.relative_to(source_folder)
     photo_id = hashlib.sha256(relative_path.as_posix().encode("utf-8")).hexdigest()
@@ -258,12 +461,21 @@ def _process_image(
                         config.max_image_width,
                     )
                     try:
-                        _save_webp_atomic(
-                            web_image,
-                            image_destination,
-                            quality=config.webp_quality,
-                            icc_profile=icc_profile,
-                        )
+                        if r2_client is None:
+                            _save_webp_atomic(
+                                web_image,
+                                image_destination,
+                                quality=config.webp_quality,
+                                icc_profile=icc_profile,
+                            )
+                        else:
+                            _upload_webp_if_changed(
+                                web_image,
+                                object_key=f"images/{photo_id}.webp",
+                                config=config,
+                                r2_client=r2_client,
+                                icc_profile=icc_profile,
+                            )
                     finally:
                         web_image.close()
 
@@ -272,12 +484,21 @@ def _process_image(
                         config.thumbnail_width,
                     )
                     try:
-                        _save_webp_atomic(
-                            thumbnail,
-                            thumbnail_destination,
-                            quality=config.webp_quality,
-                            icc_profile=icc_profile,
-                        )
+                        if r2_client is None:
+                            _save_webp_atomic(
+                                thumbnail,
+                                thumbnail_destination,
+                                quality=config.webp_quality,
+                                icc_profile=icc_profile,
+                            )
+                        else:
+                            _upload_webp_if_changed(
+                                thumbnail,
+                                object_key=f"thumbnails/{photo_id}.webp",
+                                config=config,
+                                r2_client=r2_client,
+                                icc_profile=icc_profile,
+                            )
                     finally:
                         thumbnail.close()
                 finally:
@@ -371,13 +592,15 @@ def process_gallery(config: ProcessorConfig) -> ProcessingResult:
     validator = Draft202012Validator(schema)
 
     image_paths = _find_images(source_folder)
-    if not image_paths:
+    if not image_paths and config.r2 is None:
         raise FileNotFoundError(
             f"No JPG, JPEG, PNG, or WEBP images found in {source_folder}"
         )
 
-    config.gallery_images_folder.mkdir(parents=True, exist_ok=True)
-    config.gallery_thumbnails_folder.mkdir(parents=True, exist_ok=True)
+    r2_client = _create_r2_client(config.r2) if config.r2 is not None else None
+    if r2_client is None:
+        config.gallery_images_folder.mkdir(parents=True, exist_ok=True)
+        config.gallery_thumbnails_folder.mkdir(parents=True, exist_ok=True)
 
     photos: list[PhotoMetadata] = []
     failed_files: list[str] = []
@@ -387,6 +610,7 @@ def process_gallery(config: ProcessorConfig) -> ProcessingResult:
                 source_path,
                 source_folder=source_folder,
                 config=config,
+                r2_client=r2_client,
             )
             validator.validate(photo)
         except (
@@ -404,6 +628,13 @@ def process_gallery(config: ProcessorConfig) -> ProcessingResult:
 
         photos.append(photo)
         LOGGER.info("Processed %s", source_path)
+
+    if r2_client is not None and not failed_files:
+        _remove_stale_r2_objects(r2_client, settings=config.r2, photos=photos)
+    elif r2_client is not None:
+        LOGGER.warning(
+            "Skipping Cloudflare R2 cleanup because some source images failed."
+        )
 
     _write_metadata_atomic(config.metadata_path, photos)
     LOGGER.info(

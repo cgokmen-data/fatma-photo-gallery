@@ -16,6 +16,16 @@ export type PhotoMetadata = {
   thumbnailPath: string;
 };
 
+export function getGalleryAssetUrl(path: string): string {
+  const publicUrl = process.env.NEXT_PUBLIC_R2_PUBLIC_URL?.replace(/\/+$/, "");
+  if (!publicUrl) {
+    return path;
+  }
+
+  const objectKey = path.replace(/^\/gallery\//, "");
+  return `${publicUrl}/${objectKey}`;
+}
+
 export function formatPhotoDate(dateTaken: string): string {
   const date = new Date(dateTaken);
   if (Number.isNaN(date.getTime())) {

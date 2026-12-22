@@ -1,5 +1,9 @@
 import Image from "next/image";
-import { formatPhotoDate, type PhotoMetadata } from "@/lib/gallery-shared";
+import {
+  formatPhotoDate,
+  getGalleryAssetUrl,
+  type PhotoMetadata,
+} from "@/lib/gallery-shared";
 
 type PhotoCardProps = {
   photo: PhotoMetadata;
@@ -16,7 +20,7 @@ export default function PhotoCard({ photo, onSelect }: PhotoCardProps) {
         className="group block w-full overflow-hidden rounded-xl border border-white/10 bg-white/[0.03] text-left transition hover:border-amber-100/40 focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-amber-200"
       >
         <Image
-          src={photo.thumbnailPath}
+          src={getGalleryAssetUrl(photo.thumbnailPath)}
           alt={photo.title}
           width={photo.width}
           height={photo.height}

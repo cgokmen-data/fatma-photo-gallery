@@ -4,5 +4,10 @@
   "gallery_thumbnails_folder": "public\\gallery\\thumbnails",
   "webp_quality": 82,
   "max_image_width": 2560,
-  "thumbnail_width": 400
+  "thumbnail_width": 400,
+  "r2_account_id": "",
+  "r2_access_key_id": "",
+  "r2_secret_access_key": "",
+  "r2_bucket_name": "fatma-photo-gallery",
+  "r2_public_url": ""
 }
