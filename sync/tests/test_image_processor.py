@@ -146,16 +146,20 @@ class ImageProcessorTests(unittest.TestCase):
         self.assertEqual(result.success_count, 4)
         self.assertEqual(result.error_count, 0)
         manifest = json.loads(self.metadata_path.read_text(encoding="utf-8"))
-        self.assertEqual(len(manifest), result.success_count)
-        self.assertEqual(manifest[0]["dateTaken"], "2024-01-01T00:00:00Z")
+        photos = manifest["photos"]
+        self.assertEqual(len(photos), result.success_count)
+        self.assertEqual(manifest["tags"], ["nested"])
+        self.assertEqual(photos[0]["dateTaken"], "2024-01-01T00:00:00Z")
         schema = json.loads(
             (Path(__file__).parents[1] / "metadata.schema.json").read_text(
                 encoding="utf-8"
             )
         )
-        validator = Draft202012Validator(schema)
-        for photo in manifest:
-            validator.validate(photo)
+        manifest_validator = Draft202012Validator(schema)
+        photo_validator = Draft202012Validator(schema["$defs"]["photo"])
+        manifest_validator.validate(manifest)
+        for photo in photos:
+            photo_validator.validate(photo)
             self.assertTrue(
                 (self.public_folder / photo["imagePath"].lstrip("/")).is_file()
             )
@@ -164,7 +168,7 @@ class ImageProcessorTests(unittest.TestCase):
             )
 
         transparent_photo = next(
-            photo for photo in manifest if photo["filename"] == "transparent.png"
+            photo for photo in photos if photo["filename"] == "transparent.png"
         )
         self.assertEqual(transparent_photo["album"], "nested")
         self.assertEqual(transparent_photo["relativePath"], "nested/transparent.png")
@@ -173,9 +177,9 @@ class ImageProcessorTests(unittest.TestCase):
             for key, value in transparent_photo.items()
             if key not in {"album", "relativePath"}
         }
-        validator.validate(legacy_photo)
+        photo_validator.validate(legacy_photo)
 
-        landscape = next(photo for photo in manifest if photo["filename"] == "landscape.jpg")
+        landscape = next(photo for photo in photos if photo["filename"] == "landscape.jpg")
         with Image.open(
             self.public_folder / landscape["imagePath"].lstrip("/")
         ) as image:
@@ -210,13 +214,73 @@ class ImageProcessorTests(unittest.TestCase):
         result = process_gallery(self.config)
 
         self.assertEqual(result.success_count, 1)
-        photo = json.loads(self.metadata_path.read_text(encoding="utf-8"))[0]
+        photo = json.loads(self.metadata_path.read_text(encoding="utf-8"))[
+            "photos"
+        ][0]
         self.assertEqual(photo["camera"], "Example Camera")
         self.assertEqual(photo["lens"], "Prime 50mm")
         self.assertEqual(photo["iso"], 100)
         self.assertEqual(photo["aperture"], 2.8)
         self.assertEqual(photo["shutterSpeed"], "1/125 s")
         self.assertEqual(photo["dateTaken"], "2023-05-06T07:08:09Z")
+
+    def test_merges_exif_folder_and_custom_tags_in_turkish_order(self) -> None:
+        exif = Image.Exif()
+        exif[ExifTags.Base.XPKeywords] = (
+            "Gün doğumu; İzmir".encode("utf-16le") + b"\x00\x00"
+        )
+        self._save_image(
+            "en güzel 2025/Ülkeler/Fas/desert.jpg",
+            "JPEG",
+            (64, 32),
+            exif=exif,
+        )
+        self._save_image("root.jpg", "JPEG", (64, 32))
+        tags_path = self.root / "tags.json"
+        tags_path.write_text(
+            json.dumps(
+                {
+                    "by_folder": {
+                        "en güzel 2025": ["Seyahat"],
+                        "en güzel 2025\\Ülkeler\\Fas": ["Afrika", "Çöl"],
+                        "Fas": ["çöl"],
+                    },
+                    "by_file": {
+                        "en güzel 2025\\Ülkeler\\Fas\\desert.jpg": ["İzmir", "Özel"]
+                    },
+                },
+                ensure_ascii=False,
+            ),
+            encoding="utf-8",
+        )
+        expected_tags = [
+            "Afrika",
+            "Çöl",
+            "en güzel 2025",
+            "Fas",
+            "Gün doğumu",
+            "İzmir",
+            "Özel",
+            "Seyahat",
+            "Ülkeler",
+        ]
+
+        with patch("sync.image_processor.TAGS_CONFIG", tags_path):
+            result = process_gallery(self.config)
+
+        self.assertEqual(result.success_count, 2)
+        manifest = json.loads(self.metadata_path.read_text(encoding="utf-8"))
+        tagged_photo = next(
+            photo
+            for photo in manifest["photos"]
+            if photo["filename"] == "desert.jpg"
+        )
+        root_photo = next(
+            photo for photo in manifest["photos"] if photo["filename"] == "root.jpg"
+        )
+        self.assertEqual(tagged_photo["tags"], expected_tags)
+        self.assertEqual(root_photo["tags"], [])
+        self.assertEqual(manifest["tags"], expected_tags)
 
     def test_processes_mpo_image_with_jpeg_extension(self) -> None:
         source_path = self.source_folder / "Bangladeş" / "stereo.jpg"
@@ -237,10 +301,11 @@ class ImageProcessorTests(unittest.TestCase):
         self.assertEqual(result.success_count, 1)
         self.assertEqual(result.error_count, 0)
         manifest = json.loads(self.metadata_path.read_text(encoding="utf-8"))
-        self.assertEqual([photo["filename"] for photo in manifest], ["stereo.jpg"])
-        self.assertEqual(manifest[0]["album"], "Bangladeş")
-        self.assertEqual(manifest[0]["relativePath"], "Bangladeş/stereo.jpg")
-        image_path = self.public_folder / manifest[0]["imagePath"].lstrip("/")
+        photos = manifest["photos"]
+        self.assertEqual([photo["filename"] for photo in photos], ["stereo.jpg"])
+        self.assertEqual(photos[0]["album"], "Bangladeş")
+        self.assertEqual(photos[0]["relativePath"], "Bangladeş/stereo.jpg")
+        image_path = self.public_folder / photos[0]["imagePath"].lstrip("/")
         with Image.open(image_path) as image:
             self.assertEqual(image.format, "WEBP")
 
@@ -256,7 +321,10 @@ class ImageProcessorTests(unittest.TestCase):
         self.assertEqual(result.error_count, 1)
         self.assertEqual(result.failed_files, ("broken.jpg",))
         manifest = json.loads(self.metadata_path.read_text(encoding="utf-8"))
-        self.assertEqual([photo["filename"] for photo in manifest], ["good.jpg"])
+        self.assertEqual(
+            [photo["filename"] for photo in manifest["photos"]],
+            ["good.jpg"],
+        )
         self.assertIn("Could not process image broken.jpg", logs.output[0])
 
     def test_empty_source_does_not_publish_an_empty_manifest(self) -> None:
@@ -337,7 +405,7 @@ class ImageProcessorTests(unittest.TestCase):
         self.assertEqual(result.success_count, 0)
         self.assertEqual(
             json.loads(self.metadata_path.read_text(encoding="utf-8")),
-            [],
+            {"photos": [], "tags": []},
         )
         self.assertEqual(r2_client.objects, {"unmanaged/keep.txt": b"keep"})
 

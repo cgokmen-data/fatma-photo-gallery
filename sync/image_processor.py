@@ -22,8 +22,10 @@ from PIL import Image, ImageOps, UnidentifiedImageError
 
 if __package__:
     from .exif_reader import read_exif
+    from .tagging import TagRules, load_tag_rules, sort_unique_tags, tags_for_photo
 else:
     from exif_reader import read_exif
+    from tagging import TagRules, load_tag_rules, sort_unique_tags, tags_for_photo
 
 
 LOGGER = logging.getLogger("gallery.image_processor")
@@ -33,6 +35,7 @@ SUPPORTED_EXTENSIONS = {".jpg", ".jpeg", ".png", ".webp"}
 DEFAULT_CONFIG = SYNC_FOLDER / "config.local.json"
 EXAMPLE_CONFIG = SYNC_FOLDER / "config.local.example.json"
 METADATA_SCHEMA = SYNC_FOLDER / "metadata.schema.json"
+TAGS_CONFIG = SYNC_FOLDER / "tags.json"
 
 
 @dataclass(frozen=True)
@@ -70,8 +73,14 @@ class PhotoMetadata(TypedDict):
     iso: int | None
     aperture: float | None
     shutterSpeed: str | None
+    tags: list[str]
     imagePath: str
     thumbnailPath: str
+
+
+class GalleryManifest(TypedDict):
+    photos: list[PhotoMetadata]
+    tags: list[str]
 
 
 @dataclass(frozen=True)
@@ -433,6 +442,7 @@ def _process_image(
     *,
     source_folder: Path,
     config: ProcessorConfig,
+    tag_rules: TagRules,
     r2_client: Any | None = None,
 ) -> PhotoMetadata:
     relative_path = source_path.relative_to(source_folder)
@@ -521,6 +531,7 @@ def _process_image(
         "iso": exif["iso"],
         "aperture": exif["aperture"],
         "shutterSpeed": exif["shutterSpeed"],
+        "tags": tags_for_photo(exif["keywords"], relative_path, tag_rules),
         "imagePath": _public_path(image_destination, public_folder),
         "thumbnailPath": _public_path(thumbnail_destination, public_folder),
     }
@@ -528,7 +539,7 @@ def _process_image(
 
 def _write_metadata_atomic(
     metadata_path: Path,
-    photos: list[PhotoMetadata],
+    manifest: GalleryManifest,
 ) -> None:
     metadata_path.parent.mkdir(parents=True, exist_ok=True)
     temporary_path: Path | None = None
@@ -542,7 +553,7 @@ def _write_metadata_atomic(
             delete=False,
         ) as temporary_file:
             temporary_path = Path(temporary_file.name)
-            json.dump(photos, temporary_file, ensure_ascii=False, indent=2)
+            json.dump(manifest, temporary_file, ensure_ascii=False, indent=2)
             temporary_file.write("\n")
             temporary_file.flush()
             os.fsync(temporary_file.fileno())
@@ -589,7 +600,9 @@ def process_gallery(config: ProcessorConfig) -> ProcessingResult:
 
     schema = json.loads(METADATA_SCHEMA.read_text(encoding="utf-8"))
     Draft202012Validator.check_schema(schema)
-    validator = Draft202012Validator(schema)
+    photo_validator = Draft202012Validator(schema["$defs"]["photo"])
+    manifest_validator = Draft202012Validator(schema)
+    tag_rules = load_tag_rules(TAGS_CONFIG)
 
     image_paths = _find_images(source_folder)
     if not image_paths and config.r2 is None:
@@ -610,9 +623,10 @@ def process_gallery(config: ProcessorConfig) -> ProcessingResult:
                 source_path,
                 source_folder=source_folder,
                 config=config,
+                tag_rules=tag_rules,
                 r2_client=r2_client,
             )
-            validator.validate(photo)
+            photo_validator.validate(photo)
         except (
             OSError,
             ValueError,
@@ -636,10 +650,17 @@ def process_gallery(config: ProcessorConfig) -> ProcessingResult:
             "Skipping Cloudflare R2 cleanup because some source images failed."
         )
 
-    _write_metadata_atomic(config.metadata_path, photos)
+    manifest: GalleryManifest = {
+        "photos": photos,
+        "tags": sort_unique_tags(
+            [tag for photo in photos for tag in photo["tags"]]
+        ),
+    }
+    manifest_validator.validate(manifest)
+    _write_metadata_atomic(config.metadata_path, manifest)
     LOGGER.info(
         "Published metadata for %s photo(s) to %s; %s image(s) failed.",
-        len(photos),
+        len(manifest["photos"]),
         config.metadata_path,
         len(failed_files),
     )

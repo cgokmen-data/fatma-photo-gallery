@@ -12,6 +12,7 @@ export type PhotoMetadata = {
   iso?: number | null;
   aperture?: number | null;
   shutterSpeed?: string | null;
+  tags: string[];
   imagePath: string;
   thumbnailPath: string;
 };

@@ -38,6 +38,21 @@ python -m sync.sync
 
 The processor writes WebP images and thumbnails to R2 when configured, otherwise to the local gallery; `public/gallery/metadata.json` remains local in both modes. R2 uploads use immutable cache headers, skip unchanged objects by size and ETag, and remove stale `images/` and `thumbnails/` keys only after a fully successful processing run. Cleanup is skipped when any source image fails. An existing but empty source folder in R2 mode is treated as an intentional removal of all photos and clears those two managed prefixes; a missing source folder always stops the sync. Each new metadata entry includes `album` (the source file's parent folder) and `relativePath` (the path relative to the configured source folder, using forward slashes). Both fields are optional when reading older metadata. If a photo has no usable EXIF capture date, its file modification time is recorded in UTC. Failed images are logged and excluded while metadata is still written for successful images; the final summary lists the success count, error count, and failed paths.
 
+Photo tags combine EXIF/IPTC/XMP keywords, every source-relative folder name, and optional rules in `sync/tags.json`. The rules map source-relative folder paths (or individual folder names) and source-relative file paths (or filenames) to a string or list of strings:
+
+```json
+{
+  "by_folder": {
+    "en güzel 2025/Ülkeler/Fas": ["Afrika"]
+  },
+  "by_file": {
+    "en güzel 2025/Ülkeler/Fas/desert.jpg": ["Favori"]
+  }
+}
+```
+
+Generated metadata has a `photos` array with per-photo `tags` and a unique, Turkish-alphabetically sorted top-level `tags` list. If the rules file is missing, the sync creates an empty `by_folder`/`by_file` template.
+
 ## Learn More
 
 To learn more about Next.js, take a look at the following resources:

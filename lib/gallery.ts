@@ -4,8 +4,20 @@ import type { PhotoMetadata } from "./gallery-shared";
 
 export type { PhotoMetadata } from "./gallery-shared";
 
+type PhotoMetadataInput = Omit<PhotoMetadata, "tags"> & {
+  tags?: string[];
+};
+
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function isTagList(value: unknown): value is string[] {
+  return (
+    Array.isArray(value) &&
+    value.every((tag) => typeof tag === "string" && tag.trim().length > 0) &&
+    new Set(value).size === value.length
+  );
 }
 
 function isGalleryPath(value: unknown, folder: string): value is string {
@@ -29,7 +41,7 @@ function isSourceRelativePath(value: unknown): value is string {
   );
 }
 
-function isPhotoMetadata(value: unknown): value is PhotoMetadata {
+function isPhotoMetadata(value: unknown): value is PhotoMetadataInput {
   if (!isRecord(value)) {
     return false;
   }
@@ -71,6 +83,7 @@ function isPhotoMetadata(value: unknown): value is PhotoMetadata {
     optionalPositiveInteger("iso") &&
     optionalPositiveNumber("aperture") &&
     optionalString("shutterSpeed") &&
+    (!("tags" in value) || isTagList(value.tags)) &&
     isGalleryPath(value.imagePath, "/gallery/images") &&
     isGalleryPath(value.thumbnailPath, "/gallery/thumbnails")
   );
@@ -85,14 +98,25 @@ export async function getGalleryPhotos(): Promise<PhotoMetadata[]> {
   );
   const metadata = JSON.parse(await readFile(metadataPath, "utf8")) as unknown;
 
-  if (!Array.isArray(metadata)) {
-    throw new Error(`Gallery metadata must be an array: ${metadataPath}`);
+  let photoEntries: unknown[];
+  if (Array.isArray(metadata)) {
+    photoEntries = metadata;
+  } else if (
+    isRecord(metadata) &&
+    Array.isArray(metadata.photos) &&
+    isTagList(metadata.tags)
+  ) {
+    photoEntries = metadata.photos;
+  } else {
+    throw new Error(
+      `Gallery metadata must be an array or a photos/tags manifest: ${metadataPath}`,
+    );
   }
 
   const photos: PhotoMetadata[] = [];
   const ids = new Set<string>();
 
-  for (const [index, item] of metadata.entries()) {
+  for (const [index, item] of photoEntries.entries()) {
     if (!isPhotoMetadata(item)) {
       throw new Error(`Invalid photo metadata at index ${index}: ${metadataPath}`);
     }
@@ -101,7 +125,7 @@ export async function getGalleryPhotos(): Promise<PhotoMetadata[]> {
     }
 
     ids.add(item.id);
-    photos.push(item);
+    photos.push({ ...item, tags: item.tags ?? [] });
   }
 
   return photos;

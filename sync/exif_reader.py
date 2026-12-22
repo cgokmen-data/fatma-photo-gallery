@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 import re
+import xml.etree.ElementTree as ET
 from datetime import datetime
 from fractions import Fraction
 from pathlib import Path
@@ -29,6 +30,7 @@ class ExifMetadata(TypedDict):
     aperture: float | None
     shutterSpeed: str | None
     dateTaken: str | None
+    keywords: list[str]
 
 
 def _text(value: object) -> str | None:
@@ -172,6 +174,119 @@ def _date_taken(exif: Image.Exif, exif_ifd: dict[int, object]) -> str | None:
     return None
 
 
+def _keyword_values(value: object, *, encoding: str = "utf-8") -> list[str]:
+    if isinstance(value, bytes):
+        if encoding == "utf-8" and len(value) % 2 == 0 and b"\x00" in value[1::2]:
+            encoding = "utf-16le"
+        try:
+            value = value.decode(encoding, errors="replace")
+        except LookupError:
+            value = value.decode("utf-8", errors="replace")
+
+    if isinstance(value, str):
+        candidates = re.split(r"[;\x00]+", value)
+    elif isinstance(value, (tuple, list)):
+        candidates = [
+            candidate
+            for item in value
+            for candidate in _keyword_values(item, encoding=encoding)
+        ]
+    else:
+        return []
+
+    return [candidate.strip() for candidate in candidates if candidate.strip()]
+
+
+def _iptc_records(data: bytes) -> list[tuple[int, int, bytes]]:
+    records: list[tuple[int, int, bytes]] = []
+    offset = 0
+    while offset < len(data):
+        marker = data.find(b"\x1c", offset)
+        if marker < 0 or marker + 5 > len(data):
+            break
+        record_number = data[marker + 1]
+        dataset_number = data[marker + 2]
+        length = int.from_bytes(data[marker + 3 : marker + 5], "big")
+        value_start = marker + 5
+        if length & 0x8000:
+            length_bytes = length & 0x7FFF
+            length_end = value_start + length_bytes
+            if length_bytes == 0 or length_end > len(data):
+                break
+            length = int.from_bytes(data[value_start:length_end], "big")
+            value_start = length_end
+        value_end = value_start + length
+        if value_end > len(data):
+            break
+        records.append((record_number, dataset_number, data[value_start:value_end]))
+        offset = value_end
+    return records
+
+
+def _iptc_keywords(photoshop: object) -> list[str]:
+    if not isinstance(photoshop, dict):
+        return []
+    iptc_data = photoshop.get(0x0404)
+    if not isinstance(iptc_data, bytes):
+        return []
+
+    records = _iptc_records(iptc_data)
+    encoding = (
+        "utf-8"
+        if any(
+            record == 1 and dataset == 90 and value == b"\x1b%G"
+            for record, dataset, value in records
+        )
+        else "latin-1"
+    )
+    return [
+        keyword
+        for record, dataset, value in records
+        if record == 2 and dataset == 25
+        for keyword in _keyword_values(value, encoding=encoding)
+    ]
+
+
+def _xmp_keywords(value: object) -> list[str]:
+    if isinstance(value, bytes):
+        value = value.decode("utf-8", errors="replace")
+    if not isinstance(value, str):
+        return []
+    try:
+        root = ET.fromstring(value)
+    except ET.ParseError:
+        return []
+
+    keywords: list[str] = []
+    keyword_properties = {"subject", "keywords", "keyword", "hierarchicalsubject"}
+    for element in root.iter():
+        if not isinstance(element.tag, str):
+            continue
+        local_name = element.tag.rsplit("}", 1)[-1].casefold()
+        for attribute, attribute_value in element.attrib.items():
+            attribute_name = attribute.rsplit("}", 1)[-1].casefold()
+            if attribute_name in keyword_properties:
+                keywords.extend(_keyword_values(attribute_value))
+        if local_name not in keyword_properties:
+            continue
+        if element.text and not list(element):
+            keywords.extend(_keyword_values(element.text))
+        for descendant in element.iter():
+            if descendant is not element and not list(descendant) and descendant.text:
+                keywords.extend(_keyword_values(descendant.text))
+    return keywords
+
+
+def _keywords(exif: Image.Exif, image_info: dict[str, object]) -> list[str]:
+    keywords: list[str] = []
+    for tag in (ExifTags.Base.XPKeywords, ExifTags.Base.XPSubject):
+        keywords.extend(_keyword_values(exif.get(tag)))
+    keywords.extend(_iptc_keywords(image_info.get("photoshop")))
+    for key in ("xmp", "XML:com.adobe.xmp"):
+        keywords.extend(_xmp_keywords(image_info.get(key)))
+    return keywords
+
+
 def read_exif(image_path: str | Path) -> ExifMetadata:
     """Return normalized EXIF fields from a JPG, JPEG, PNG, or WEBP image.
 
@@ -195,6 +310,7 @@ def read_exif(image_path: str | Path) -> ExifMetadata:
 
         exif = image.getexif()
         exif_ifd = exif.get_ifd(ExifTags.IFD.Exif)
+        keywords = _keywords(exif, image.info)
 
     iso = _first_positive_integer(
         exif_ifd.get(ExifTags.Base.ISOSpeedRatings),
@@ -214,6 +330,7 @@ def read_exif(image_path: str | Path) -> ExifMetadata:
         "aperture": _aperture(exif_ifd),
         "shutterSpeed": _format_shutter_speed(exif_ifd),
         "dateTaken": _date_taken(exif, exif_ifd),
+        "keywords": keywords,
     }
 
 

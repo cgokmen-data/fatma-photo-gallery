@@ -1,92 +1,143 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://fatma-photo-gallery.example/schemas/metadata.schema.json",
-  "title": "Photo metadata",
-  "description": "Metadata for a photo displayed in the gallery.",
+  "title": "Gallery metadata",
+  "description": "Photo entries and the deduplicated list of gallery tags.",
   "type": "object",
   "properties": {
-    "id": {
-      "type": "string",
-      "minLength": 1,
-      "description": "Stable unique identifier for the photo."
+    "photos": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/photo"
+      }
     },
-    "filename": {
-      "type": "string",
-      "minLength": 1,
-      "description": "Original source filename, including its extension."
-    },
-    "album": {
-      "type": "string",
-      "description": "Name of the source file's parent folder; empty for files at the source root."
-    },
-    "relativePath": {
-      "type": "string",
-      "minLength": 1,
-      "description": "Source path relative to the configured source folder, using forward slashes."
-    },
-    "title": {
-      "type": "string",
-      "minLength": 1,
-      "description": "Human-readable title shown in the gallery."
-    },
-    "dateTaken": {
-      "type": "string",
-      "format": "date-time",
-      "description": "Capture date and time in ISO 8601 format."
-    },
-    "width": {
-      "type": "integer",
-      "minimum": 1,
-      "description": "Width of the original photo in pixels."
-    },
-    "height": {
-      "type": "integer",
-      "minimum": 1,
-      "description": "Height of the original photo in pixels."
-    },
-    "camera": {
-      "type": ["string", "null"],
-      "description": "Camera make and model, when available."
-    },
-    "lens": {
-      "type": ["string", "null"],
-      "description": "Lens make and model, when available."
-    },
-    "iso": {
-      "type": ["integer", "null"],
-      "minimum": 1,
-      "description": "ISO sensitivity, when available."
-    },
-    "aperture": {
-      "type": ["number", "null"],
-      "exclusiveMinimum": 0,
-      "description": "Aperture f-number, when available."
-    },
-    "shutterSpeed": {
-      "type": ["string", "null"],
-      "minLength": 1,
-      "description": "Shutter speed as recorded or formatted for display, when available."
-    },
-    "imagePath": {
-      "type": "string",
-      "minLength": 1,
-      "description": "Gallery-relative path to the display image."
-    },
-    "thumbnailPath": {
-      "type": "string",
-      "minLength": 1,
-      "description": "Gallery-relative path to the thumbnail image."
+    "tags": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "minLength": 1
+      },
+      "uniqueItems": true
     }
   },
   "required": [
-    "id",
-    "filename",
-    "title",
-    "dateTaken",
-    "width",
-    "height",
-    "imagePath",
-    "thumbnailPath"
+    "photos",
+    "tags"
   ],
-  "additionalProperties": false
+  "additionalProperties": false,
+  "$defs": {
+    "photo": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Stable unique identifier for the photo."
+        },
+        "filename": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Original source filename, including its extension."
+        },
+        "album": {
+          "type": "string",
+          "description": "Name of the source file's parent folder; empty for files at the source root."
+        },
+        "relativePath": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Source path relative to the configured source folder, using forward slashes."
+        },
+        "title": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Human-readable title shown in the gallery."
+        },
+        "dateTaken": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Capture date and time in ISO 8601 format."
+        },
+        "width": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "Width of the original photo in pixels."
+        },
+        "height": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "Height of the original photo in pixels."
+        },
+        "camera": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Camera make and model, when available."
+        },
+        "lens": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Lens make and model, when available."
+        },
+        "iso": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 1,
+          "description": "ISO sensitivity, when available."
+        },
+        "aperture": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "exclusiveMinimum": 0,
+          "description": "Aperture f-number, when available."
+        },
+        "shutterSpeed": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "minLength": 1,
+          "description": "Shutter speed as recorded or formatted for display, when available."
+        },
+        "imagePath": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Gallery-relative path to the display image."
+        },
+        "thumbnailPath": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Gallery-relative path to the thumbnail image."
+        },
+        "tags": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          },
+          "uniqueItems": true,
+          "description": "Unique tags from image metadata, source folders, and custom rules."
+        }
+      },
+      "required": [
+        "id",
+        "filename",
+        "title",
+        "dateTaken",
+        "width",
+        "height",
+        "imagePath",
+        "thumbnailPath",
+        "tags"
+      ],
+      "additionalProperties": false
+    }
+  }
 }
